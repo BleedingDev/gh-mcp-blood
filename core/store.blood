@@ -1,0 +1,112 @@
+/// Each accepted job is durable before GitHub receives 202. Only completed digests enter the event journal.
+namespace digest
+
+const EVENT: str = "github.ci.attempt_changed"
+
+@derive(std.Json)
+struct Target { repo: str, id: u64, branch: str }
+
+@derive(std.Json)
+struct Notice {
+    delivery: str, run: u64, attempt: u64, head: str, job: u64, conclusion: str
+}
+
+@derive(std.Json)
+struct Job { job: u64, status: str, digest: Option<Digest> }
+
+@derive(std.Json)
+struct Attempt {
+    run: u64, attempt: u64, head: str, revision: u64, conclusion: Option<str>, terminal: bool, jobs: Vec<Job>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Change {
+    repository_id: str, run_id: str, attempt: u64, head_sha: str,
+    revision: u64, terminal: bool, failed_jobs: u64, conclusion: Option<str>
+}
+
+fn change(id: u64, a: Attempt) -> Change {
+    Change { repository_id: "$id", run_id: "${a.run}", attempt: a.attempt, head_sha: a.head.clone(),
+        revision: a.revision, terminal: a.terminal, failed_jobs: a.jobs.len(),
+        conclusion: if a.terminal { a.conclusion.clone() } else { .None } }
+}
+
+fn val(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn cell(rows: bsqlite.RowSet, i: u64, column: u64) -> str fails { bsqlite.Error } {
+    let v = rows.cell(i, column) ?? fail bsqlite.Error.Usage
+    v.as_str() ?? fail bsqlite.Error.Usage
+}
+fn number(rows: bsqlite.RowSet, i: u64, column: u64) -> u64 fails { bsqlite.Error } {
+    let v = rows.cell(i, column) ?? fail bsqlite.Error.Usage
+    (v.as_i64() ?? fail bsqlite.Error.Usage).to_u64()
+}
+fn query(mut db: bsqlite.Database, sql: str, args: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(sql, args.view_of())?
+}
+fn write(mut db: bsqlite.Database, sql: str, args: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params(sql, args.view_of())?
+}
+fn initialize(mut db: bsqlite.Database, target: Target, nonce: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS job_index(job INTEGER PRIMARY KEY,run INTEGER,n INTEGER); CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY,target TEXT,epoch TEXT); CREATE TABLE IF NOT EXISTS seen(delivery TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS attempts(run INTEGER,n INTEGER,record TEXT,closed INTEGER,PRIMARY KEY(run,n)); CREATE TABLE IF NOT EXISTS inbox(job INTEGER PRIMARY KEY,run INTEGER,n INTEGER,notice TEXT); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,stamp TEXT,data TEXT);")?
+    let config = std.json.encode(target)
+    let _ = write(mut db, "INSERT OR IGNORE INTO config VALUES(1,?,?)", [txt(config),txt(nonce)])?
+    let rows = db.query("SELECT target,epoch FROM config WHERE id=1")?
+    if cell(rows,0,0)? != config { fail bsqlite.Error.Usage }
+    cell(rows,0,1)?
+}
+fn lookup(mut db: bsqlite.Database, run: u64, attempt: u64) -> Option<Attempt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = query(mut db,"SELECT record FROM attempts WHERE run=? AND (n=? OR ?=0) ORDER BY n DESC LIMIT 1",[val(run),val(attempt),val(attempt)])?
+    if rows.is_empty() { return .None }
+    .Some(std.json.decode<Attempt>(cell(rows,0,0)?) ?? fail bsqlite.Error.Usage)
+}
+fn save(mut db: bsqlite.Database, a: Attempt) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = write(mut db,"INSERT OR REPLACE INTO attempts VALUES(?,?,?,?)",[val(a.run),val(a.attempt),txt(std.json.encode(a)),bsqlite.OwnedVal.bool(a.terminal)])?
+}
+fn publish(mut db: bsqlite.Database, id: u64, mut a: Attempt) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let pending = query(mut db,"SELECT job FROM inbox WHERE run=? AND n=? LIMIT 1",[val(a.run),val(a.attempt)])?
+    a.terminal = a.terminal || (a.conclusion is .Some && pending.is_empty())
+    a.revision += 1
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let _ = write(mut db,"INSERT INTO events(stamp,data) VALUES(?,?)",[txt(stamp),txt(std.json.encode(change(id,a)))])?
+    let _ = db.exec("DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events)-10000")?
+    save(mut db,a)?
+}
+fn accept(mut db: bsqlite.Database, id: u64, notice: Notice) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let queued = false
+    if write(mut db,"INSERT OR IGNORE INTO seen VALUES(?)",[txt(notice.delivery)])? > 0 {
+        let a = lookup(mut db,notice.run,notice.attempt)? ?? Attempt {run: notice.run, attempt: notice.attempt, head: notice.head.clone(), revision:0, conclusion:.None, terminal:false, jobs:[]}
+        if a.head != notice.head { fail bsqlite.Error.Usage }
+        if notice.job == 0 {
+            if a.conclusion is .None {
+                a.conclusion = .Some(notice.conclusion.clone())
+                if query(mut db,"SELECT job FROM inbox WHERE run=? AND n=? LIMIT 1",[val(a.run),val(a.attempt)])?.is_empty() {
+                    publish(mut db,id,mut a)?
+                } else { save(mut db,a)? }
+            }
+        } else if !a.jobs.any({ j => j.job == notice.job }) {
+            queued = write(mut db,"INSERT OR IGNORE INTO inbox VALUES(?,?,?,?)",[val(notice.job),val(a.run),val(a.attempt),txt(std.json.encode(notice))])? > 0
+            if queued { save(mut db,a)? }
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    queued
+}
+fn finish(mut db: bsqlite.Database, id: u64, notice: Notice, move result: Option<Digest>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    if write(mut db,"DELETE FROM inbox WHERE job=?",[val(notice.job)])? > 0 {
+        let a = lookup(mut db,notice.run,notice.attempt)? ?? fail bsqlite.Error.Usage
+        let status = match result {
+            .None => "unavailable",
+            .Some(d) => if d.findings.is_empty() { "unknown" } else { "candidate" },
+        }
+        let _ = write(mut db,"INSERT INTO job_index VALUES(?,?,?)",[val(notice.job),val(a.run),val(a.attempt)])?
+        a.jobs.push(Job { job:notice.job, status, digest:move result })
+        publish(mut db,id,mut a)?
+    }
+    let _ = db.exec("COMMIT")?
+}

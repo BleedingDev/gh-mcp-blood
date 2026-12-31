@@ -1,0 +1,24 @@
+namespace digest
+
+test "pending jobs fence completion, redelivery is idempotent and replay is ordered" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer db.close()
+        let target = Target {repo:"demo/project",id:1,branch:"main"}
+        let epoch = initialize(mut db,target,"epoch")?
+        let job = Notice {delivery:"a",job:12,run:123,head:"a",attempt:1,conclusion:"failure"}
+        assert accept(mut db,1,job)?
+        assert !accept(mut db,1,job)?
+        let end = Notice {delivery:"b",job:0,..job.clone()}
+        assert !accept(mut db,1,end)?
+        assert bounds(mut db)?.1 == 0
+        finish(mut db,1,job,extract(b"##[error]something failed"))?
+        let replay = page(mut db,epoch,.Some("epoch:0"),10)?
+        assert replay.events.len() == 1
+        assert replay.events[0].data.as_str().contains("\"terminal\":true")
+        assert !replay.events[0].data.as_str().contains("something failed")
+        assert page(mut db,epoch,.Some("other:1"),10)?.truncated
+        assert !accept(mut db,1,Notice {delivery:"c",..job.clone()})?
+        assert snapshot(mut db,epoch,1)?.attempts.is_empty()
+    }
+}

@@ -1,0 +1,93 @@
+namespace digest
+
+@derive(std.Json)
+struct Snapshot { cursor: str, attempts: Vec<Change> }
+@derive(std.Json)
+struct Group { fingerprint: str, finding: Entry, jobs: Vec<u64> }
+@derive(std.Json)
+struct Manifest {
+    untrusted: bool, repo: str, run: u64, attempt: u64, head: str, revision: u64, terminal: bool,
+    conclusion: Option<str>, jobs: Vec<Job>, groups: Vec<Group>
+}
+@derive(std.Json)
+struct Detail { untrusted: bool, job: u64, status: str, digest: Option<Digest> }
+
+fn signature(f: Entry) -> str {
+    let loc = if f.kind == "esbuild" && f.message.starts_with("No matching export in ") { "" } else { f.location.clone() }
+    let fields: Vec<str> = [f.kind.clone(),loc,f.message.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+fn manifest(repo: str, a: Attempt) -> Manifest {
+    let groups: Vec<Group> = []
+    let index: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for j in a.jobs {
+        if j.digest is .Some(d) {
+            for f in d.findings {
+                let hash = signature(f)
+                if index.get_view(hash) is .Some(i) {
+                    if !groups[i].jobs.contains(j.job) { groups[i].jobs.push(j.job) }
+                } else {
+                    index.insert(hash.clone(),groups.len())
+                    groups.push(Group {fingerprint:hash,finding:f.clone(),jobs:[j.job]})
+                }
+            }
+        }
+    }
+    Manifest { untrusted:true, repo:repo.clone(),run:a.run,attempt:a.attempt,head:a.head.clone(),revision:a.revision,
+        terminal:a.terminal,conclusion:a.conclusion.clone(),jobs:a.jobs.clone(),groups }
+}
+fn bounds(mut db: bsqlite.Database) -> (u64,u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT min(seq),max(seq) FROM events")?
+    (number(rows,0,0) ?? 1,number(rows,0,1) ?? 0)
+}
+fn page(mut db: bsqlite.Database, epoch: str, cursor: Option<str>, limit: u64) -> mcp.events.PollResult
+    needs { std.sys.Fs } fails { bsqlite.Error, mcp.Error } {
+    let (lo,hi) = bounds(mut db)?
+    let pos = hi
+    if cursor is .Some(c) {
+        pos = if c.starts_with("$epoch:") { std.text.parse_u64(c[epoch.len()+1..c.len()]) ?? hi+1 } else { hi+1 }
+    }
+    let truncated = pos < lo-1 || pos > hi
+    if truncated { pos = lo-1 }
+    let events: Vec<mcp.events.Occurrence> = []
+    if pos < hi {
+        let rows = query(mut db,"SELECT seq,stamp,data FROM events WHERE seq>? ORDER BY seq LIMIT ?",[val(pos),val(std.num.min(limit,100))])?
+        for i in 0..rows.len() {
+            pos = number(rows,i,0)?
+            events.push(mcp.events.Occurrence {event_id:"$epoch:$pos",name:EVENT.clone(),timestamp:cell(rows,i,1)?,
+                data:mcp.JsonObject.parse(cell(rows,i,2)?)?,cursor:.Some("$epoch:$pos")})
+        }
+    }
+    mcp.events.PollResult { events,cursor:.Some("$epoch:$pos"),truncated,has_more:pos < hi,next_poll_ms:10000 }
+}
+fn snapshot(mut db: bsqlite.Database, epoch: str, id: u64) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT record FROM attempts WHERE closed=0")?
+    let attempts: Vec<Change> = []
+    for i in 0..rows.len() {
+        let a = std.json.decode<Attempt>(cell(rows,i,0)?) ?? fail bsqlite.Error.Usage
+        if a.revision > 0 { attempts.push(change(id,a)) }
+    }
+    Snapshot {cursor:"$epoch:${bounds(mut db)?.1}",attempts}
+}
+fn tool(mut db: bsqlite.Database, epoch: str, target: Target, name: str, raw: str) -> mcp.Tool.Result
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name == "github_ci_snapshot" { return .text(std.json.encode(snapshot(mut db,epoch,target.id)?)) }
+    let args = std.json.Cursor.new(raw)
+    if (args.str_or("repo","") ?? "") != target.repo { return .error("Repository not configured") }
+    if name == "github_get_job_error" {
+        let job = args.u64_or("jobId",0) ?? 0
+        let rows = query(mut db,"SELECT run,n FROM job_index WHERE job=?",[val(job)])?
+        if !rows.is_empty() {
+            if lookup(mut db,number(rows,0,0)?,number(rows,0,1)?)? is .Some(a) {
+                for j in a.jobs {
+                    if j.job == job { return .text(std.json.encode(Detail {untrusted:true,job,status:j.status.clone(),digest:j.digest.clone()})) }
+                }
+            }
+        }
+    } else if name == "github_get_run_failures" {
+        let run = args.u64_or("runId",0) ?? 0
+        let n = args.u64_or("runAttempt",0) ?? 0
+        if lookup(mut db,run,n)? is .Some(a) { return .text(std.json.encode(manifest(target.repo,a))) }
+    }
+    mcp.Tool.Result.error("No matching record")
+}

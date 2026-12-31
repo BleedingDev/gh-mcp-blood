@@ -1,0 +1,69 @@
+namespace digest
+
+@derive(std.Json)
+struct Repository { full_name: str, id: u64 }
+@derive(std.Json)
+struct Completed {
+    id: u64, run_id: Option<u64>, run_attempt: u64, head_sha: str, head_branch: str, conclusion: str
+}
+@derive(std.Json)
+struct Hook { action: str, repository: Repository, workflow_job: Option<Completed>, workflow_run: Option<Completed> }
+
+struct Config { target: Target, secret: str, token: str, github: Option<str> }
+
+fn signed(secret: str, body: [u8], signature: str) -> bool {
+    if signature.len() != 71 || !signature.starts_with("sha256=") { return false }
+    let .Ok(tag) = try std.enc.hex_decode_vec(signature[7..71]) else { return false }
+    std.crypto.hmac_sha256_verify(secret,body,tag)
+}
+fn valid_id(id: u64) -> bool { id > 0 && id <= 9223372036854775807 }
+fn valid_delivery(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if id.byte(i) != '-' { return false }
+        } else if std.enc.hex_nibble(id.byte(i)) is .None { return false }
+    }
+    true
+}
+fn parse_hook(target: Target, event: str, delivery: str, body: str) -> Result<Notice,u16> {
+    if !valid_delivery(delivery) { return .Err(400) }
+    if event == "ping" { return .Err(200) }
+    let job = event == "workflow_job"
+    if !job && event != "workflow_run" { return .Err(204) }
+    if (std.json.Cursor.new(body).str_or("action","") ?? "") != "completed" { return .Err(204) }
+    let .Ok(h) = try std.json.decode<Hook>(body) else { return .Err(400) }
+    if h.repository.id != target.id || h.repository.full_name != target.repo { return .Err(204) }
+    let .Some(c) = (if job { h.workflow_job.clone() } else { h.workflow_run.clone() }) else { return .Err(400) }
+    if c.head_branch != target.branch { return .Err(204) }
+    if job && c.conclusion != "failure" && c.conclusion != "timed_out" && c.conclusion != "startup_failure" { return .Err(204) }
+    let run = if job { c.run_id ?? 0 } else { c.id }
+    if !valid_id(run) || !valid_id(c.id) || !valid_id(c.run_attempt) || c.head_sha.len() != 40 || (try std.enc.hex_decode_vec(c.head_sha)) is .Err { return .Err(400) }
+    if c.conclusion.is_empty() || c.conclusion.len() > 32 { return .Err(400) }
+    for i in 0..c.conclusion.len() { let b = c.conclusion.byte(i); if b != '_' && !std.text.is_ascii_lower(b) { return .Err(400) } }
+    .Ok(Notice { delivery:delivery.clone(), run, attempt:c.run_attempt, head:c.head_sha.clone(), job:if job { c.id } else { 0 }, conclusion:c.conclusion.clone() })
+}
+fn extract(data: [u8]) -> Option<Digest> {
+    (try std.json.decode<Digest>(render(scan(data,false),false))).ok()
+}
+fn blob(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let parts = url.split("/")
+    if parts.len() < 4 || !parts[2].ends_with(".blob.core.windows.net") { return false }
+    for i in 0..parts[2].len() { let b = parts[2].byte(i); if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '-' { return false } }
+    true
+}
+fn fetch(config: Config, job: u64) -> Option<Digest> needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let .Some(token) = config.github else { return extract(b"##[error]src/item.ts:4:8: Missing property\n") }
+    let url = "https://api.github.com/repos/${config.target.repo}/actions/jobs/$job/logs"
+    let req = http.ClientRequest.get(url).with_bearer(token)?.with_header("User-Agent","gh-mcp-blood")?
+        .with_timeout(http.ClientTimeout {total_ms:4000}).with_max_response_bytes(MAX_INPUT)
+    let resp = http.Client.execute(req)?
+    if resp.status == 200 { return extract(resp.bytes()) }
+    if resp.status != 302 { return .None }
+    let .Some(location) = resp.header("Location") else { return .None }
+    if !blob(location) { return .None }
+    let download = http.ClientRequest.get(location).with_timeout(http.ClientTimeout {total_ms:4000}).with_max_response_bytes(MAX_INPUT)
+    let logs = http.Client.execute(download)?
+    if logs.status == 200 { extract(logs.bytes()) } else { .None }
+}

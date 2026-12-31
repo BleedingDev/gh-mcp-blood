@@ -1,0 +1,93 @@
+namespace digest
+
+fn connect(port: u16,token: str) -> mcp.http.Client needs { http.Client,std.sys.Clock } fails { mcp.http.Client.Error,mcp.events.Error } {
+    let cfg = mcp.client.Client.Config {mode:.Modern,capabilities:.Some(mcp.events.client_capability()?),..mcp.client.Client.Config.new("gh-mcp-blood","0.2.0")}
+    mcp.http.Client.connect(mcp.http.Client.Config {endpoint:"http://127.0.0.1:$port/mcp",bearer:.Some(token.clone()),client:cfg})?
+}
+fn read_tool(mut client: mcp.http.Client,name: str,raw: str) -> str needs { http.Client,std.sys.Clock } fails { Issue,mcp.Error,mcp.http.Client.Error } {
+    let answer = client.call_tool(name,.Some(mcp.JsonObject.parse(raw)?))?
+    let .Complete {result} = answer else { fail Issue.Demo }
+    if result.is_error || result.content.is_empty() { fail Issue.Demo }
+    let .Text {text} = result.content[0] else { fail Issue.Demo }
+    text.clone()
+}
+fn subscribe(port: u16,token: str,cursor: Option<str>) -> http.HttpStream from {}
+    needs { http.Tls,std.sys.Net,std.sys.Poll,std.sys.Clock,http.HostLookup } fails { Issue,http.ClientError,http.InvalidHeader } {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"events/stream","params":{"name":"github.ci.attempt_changed","cursor":"#
+    body.push(std.json.encode(cursor))
+    body.push(r#", "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#)
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/mcp").with_json_body(body).with_bearer(token)?
+        .with_header("Accept","application/json, text/event-stream")?.with_header("MCP-Protocol-Version","2026-07-28")?
+        .with_header("Mcp-Method","events/stream")?.with_header("Mcp-Name",EVENT)?.with_timeout(http.ClientTimeout.streaming())
+    let s = http.HttpStream.open(req,http.StreamConfig {allow_http:true,allow_private_ips:true})?
+    if s.status() != 200 { s.close(); fail Issue.Stream }
+    move s
+}
+fn receive(mut s: http.HttpStream,mut parser: http.SseParser) -> mcp.events.StreamMessage
+    needs { http.Tls,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Issue,http.ClientError,std.json.Bad,mcp.Error } {
+    let frame = s.next_sse(mut parser)? ?? fail Issue.Stream
+    let rpc = std.json.Cursor.new(frame.data)
+    let method = rpc.field("method")?.as_str()?
+    let params = std.text.from_utf8_slice(rpc.field("params")?.raw()?) ?? fail Issue.Stream
+    let .Some(.Ok(msg)) = mcp.events.decode_notification(method,.Some(mcp.JsonValue.parse(params)?)) else { fail Issue.Stream }
+    msg.clone()
+}
+fn delivery(config: Config,port: u16,job: u64,attempt: u64) needs { http.Client,std.sys.Random } fails { Issue,http.InvalidHeader,http.ClientError,std.os.Errno } {
+    let event = if job == 0 { "workflow_run" } else { "workflow_job" }
+    let item = Completed {id:if job == 0 { 123 } else { job },run_id:.Some(123),head_branch:"main",head_sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",run_attempt:attempt,conclusion:"failure"}
+    let payload = Hook {action:"completed",repository:Repository {full_name:"demo/project",id:1},workflow_job:if job == 0 { .None } else { .Some(item.clone()) },workflow_run:if job == 0 { .Some(item.clone()) } else { .None }}
+    let body = std.json.encode(payload)
+    let tag = std.enc.hex_32(std.crypto.hmac_sha256(config.secret,body))
+    let random = mcp.http.mint_session_id()?
+    let uuid = "${random[0..8]}-${random[8..12]}-${random[12..16]}-${random[16..20]}-${random[20..32]}"
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/github").with_json_body(body).with_header("X-GitHub-Event",event)?
+        .with_header("X-GitHub-Delivery",uuid)?.with_header("X-Hub-Signature-256","sha256=$tag")?
+    if http.Client.execute(req)?.status != 202 { fail Issue.Demo }
+}
+fn simulate(mode: str,config: Config,port: u16)
+    needs { std.sys.Random,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.TlsRoots,tls.Tls }
+    fails { Issue,std.sys.IoError,std.os.Errno,http.InvalidHeader,http.ClientError,mcp.http.Client.Error,mcp.Error,mcp.events.Error,std.json.Bad } {
+    provide { http.LiteralLookup,http.TlsNone,http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true,..http.ClientFetchConfig.default()}) } {
+        if mode == "playground" {
+            std.sys.Stdio.write_out("Enter: fail a shard · done: complete run · quit: stop\n")?
+            let job = 0u64
+            let attempt = 1u64
+            loop {
+                let input = std.bytes.Bytes.new()
+                if std.sys.Stdio.read_in(mut input)? == 0 { break }
+                let text = input.into_str_lossy()
+                for line in text.split("\n") {
+                    if line.trim() == "quit" { return }
+                    if line.trim() == "done" { delivery(config,port,0,attempt)?; attempt += 1 }
+                    else { job += 1; delivery(config,port,job,attempt)? }
+                    if text == "\n" { break }
+                }
+            }
+            return
+        }
+        let c = connect(port,config.token)?
+        defer c.close()
+        if c.list_tools()?.len() != 3 { fail Issue.Demo }
+        let snapshot = std.json.decode<Snapshot>(read_tool(mut c,"github_ci_snapshot","{}")?)?
+        let s = subscribe(port,config.token,.Some(snapshot.cursor.clone()))?
+        defer s.close()
+        let parser = http.SseParser.new()
+        if !(receive(mut s,mut parser)? is .Active {truncated:false,..}) { fail Issue.Stream }
+        let revision = 0u64
+        for job in [12u64,34u64,0u64] {
+            delivery(config,port,job,1)?
+            let .Event {occurrence,..} = receive(mut s,mut parser)? else { fail Issue.Stream }
+            let change = std.json.decode<Change>(occurrence.data.as_str())?
+            revision += 1
+            if change.revision != revision || change.terminal != (job == 0) { fail Issue.Demo }
+            std.sys.Stdio.write_out("${occurrence.name} revision=$revision failed=${change.failed_jobs} terminal=${change.terminal}\n")?
+        }
+        let raw = read_tool(mut c,"github_get_run_failures",r#"{"repo":"demo/project","runId":123,"runAttempt":1}"#)?
+        let report = std.json.decode<Manifest>(raw)?
+        if report.groups.len() != 1 || report.groups[0].jobs != [12u64,34u64] || report.groups[0].finding.message != "Missing property" { fail Issue.Demo }
+        let params = mcp.JsonObject.parse("{\"name\":\"$EVENT\",\"cursor\":\"${snapshot.cursor}\"}")?
+        let replay = c.request("events/poll",.Some(params),mcp.client.RequestOptions {mcp_name:.Some(EVENT.clone())})?
+        if mcp.events.decode_poll(replay)?.events.len() != 3 { fail Issue.Demo }
+        std.sys.Stdio.write_out("PASS: Missing property · jobs 12, 34 · one fingerprint · three replayed events\n")?
+    }
+}

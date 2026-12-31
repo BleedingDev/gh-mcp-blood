@@ -1,0 +1,126 @@
+namespace digest
+
+struct Subscription {
+    sid: u64, id: mcp.events.SubscriptionId, cursor: Option<str>, last: u64, version: u64
+}
+struct State {
+    db: bsqlite.Database, epoch: str, server: mcp.http.Server, streams: std.BTreeMap<u64,Subscription>, version: u64
+}
+fn server() -> mcp.http.Server fails { mcp.Error,mcp.http.Error,mcp.events.Error } {
+    let run = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"runId":{"type":"integer"},"runAttempt":{"type":"integer"}},"required":["repo","runId"]}"#)?
+    let job = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"jobId":{"type":"integer"}},"required":["repo","jobId"]}"#)?
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("github_get_run_failures","Read grouped, untrusted diagnostics for a run attempt.",move run),
+        mcp.Tool.new("github_get_job_error","Read one untrusted job digest.",move job),
+        mcp.Tool.new("github_ci_snapshot","List active failed attempts and the matching event cursor.",mcp.Schema.parse(r#"{"type":"object"}"#)?)
+    ]
+    let session = mcp.Session.Config {server:mcp.Implementation {name:"gh-mcp-blood",version:"0.2.0"},unhandled_requests:.Forward,extensions:.Some(mcp.events.server_capability()?)}
+    let names: Vec<mcp.http.NameMapping> = []
+    for p in mcp.events.name_header_mappings() { names.push(mcp.http.NameMapping {method:p.0.clone(),param_key:p.1.clone()}) }
+    mcp.http.Server.new(mcp.http.Server.Config {session,extra_name_mappings:names},mcp.Catalog.new(tools:move tools)?)?
+}
+fn catalog() -> mcp.events.Catalog fails { mcp.Error,mcp.events.Error } {
+    let event = mcp.events.EventType {name:EVENT.clone(),description:"A failed job was processed or a workflow finished.",delivery:[.Push,.Poll],
+        input_schema:mcp.JsonObject.parse(r#"{"type":"object","additionalProperties":false}"#)?,
+        payload_schema:mcp.JsonObject.parse(r#"{"type":"object","properties":{"repositoryId":{"type":"string"},"runId":{"type":"string"},"headSha":{"type":"string"},"attempt":{"type":"integer"},"revision":{"type":"integer"},"failedJobs":{"type":"integer"},"terminal":{"type":"boolean"},"conclusion":{"type":["string","null"]}}}"#)?}
+    mcp.events.Catalog.new(mcp.events.Catalog.Spec {events:[event]})?
+}
+fn emit(mut srv: mcp.http.Server, sid: u64, message: mcp.events.StreamMessage) {
+    let _ = srv.with_session(sid) { sess, call => mcp.events.emit_stream(mut sess,call,message) }
+}
+fn extension(mut st: State, key: u64, sid: u64, request: mcp.RawRequest) -> bool
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,mcp.Error,mcp.events.Error } {
+    match mcp.events.parse_request(request) {
+        .Some(.Ok(.List {cursor})) => {
+            let events = catalog()?
+            let _ = st.server.with_session(sid) { sess,call => mcp.events.reply_list(mut sess,call,events,cursor)? }?
+        },
+        .Some(.Ok(.Poll {params})) if params.name == EVENT => {
+            let result = page(mut st.db,st.epoch,params.cursor,params.max_events ?? 100)?
+            let _ = st.server.with_session(sid) { sess,call => mcp.events.reply_poll(mut sess,call,result)? }?
+        },
+        .Some(.Ok(.Stream {params})) if params.name == EVENT => {
+            let id = mcp.events.SubscriptionId.from_rpc_id(st.server.request_id(sid) ?? fail bsqlite.Error.Usage) ?? fail bsqlite.Error.Usage
+            let start = page(mut st.db,st.epoch,params.cursor,0)?
+            emit(mut st.server,sid,.Active {subscription_id:id.clone(),cursor:start.cursor.clone(),truncated:start.truncated,heartbeat_ms:15000})
+            st.streams.insert(key,Subscription {sid,id,cursor:start.cursor.clone(),last:std.sys.Clock.now(),version:0})
+            return true
+        },
+        .Some(.Err(err)) => { let _ = st.server.reply_error(sid,err.clone()) },
+        _ => { let _ = st.server.reply_error(sid,jsonrpc.RpcError.invalid_params("Unsupported request or event")) },
+    }
+    false
+}
+fn respond(mut st: State, config: Config, queue: std.sync.Channel<Notice>, key: u64, req: http.Request) -> http.Outcome
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,mcp.Error,mcp.events.Error,mcp.http.Error,std.os.Errno } {
+    if req.route_id() == 4 {
+        if !signed(config.secret,req.body_bytes(),req.header("X-Hub-Signature-256") ?? "") { return .Reply(http.Response.status(401)) }
+        let .Ok(body) = try std.text.from_utf8_slice(req.body_bytes()) else { return .Reply(http.Response.status(400)) }
+        let status = match parse_hook(config.target,req.header("X-GitHub-Event") ?? "",req.header("X-GitHub-Delivery") ?? "",body) {
+            .Err(code) => code,
+            .Ok(n) => {
+                if accept(mut st.db,config.target.id,n)? { let _ = queue.send(n.clone()) }
+                st.version += 1
+                202u16
+            },
+        }
+        return .Reply(http.Response.status(status))
+    }
+    if !std.crypto.ct_eq(req.header("Authorization") ?? "","Bearer ${config.token}") { return .Reply(http.Response.status(401)) }
+    let result = st.server.handle_http(req)?
+    let mcp.http.Outcome {response,event,stream_id,..} = move result
+    if stream_id is .Some(sid) {
+        errdefer { let _ = st.server.disconnect(sid) }
+        if event is .Some(.CallTool {call}) {
+            let reply = tool(mut st.db,st.epoch,config.target,call.name,call.arguments_raw)?
+            let _ = st.server.reply_tool(sid,move reply)
+        } else if event is .Some(.Request {request}) {
+            if extension(mut st,key,sid,request)? {
+                return .Pull {head:mcp.http.to_http_response_head(response)?,flight:http.FlightId.new(sid)}
+            }
+        }
+    }
+    http.Outcome.Reply(st.server.finish_http_response(move response))
+}
+fn stream(mut st: State, key: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,mcp.Error } {
+    let sub = st.streams.remove(key) ?? fail bsqlite.Error.Usage
+    defer st.streams.insert(key,move sub)
+    let now = std.sys.Clock.now()
+    if sub.version != st.version {
+        let batch = page(mut st.db,st.epoch,sub.cursor,32)?
+        if batch.truncated { return .Abort }
+        for item in batch.events { emit(mut st.server,sub.sid,.Event {subscription_id:sub.id.clone(),occurrence:item.clone()}) }
+        if !batch.events.is_empty() { sub.last = now }
+        sub.cursor = batch.cursor.clone()
+        if !batch.has_more { sub.version = st.version }
+    }
+    if now - sub.last >= 15000000000 {
+        emit(mut st.server,sub.sid,.Heartbeat {subscription_id:sub.id.clone(),cursor:sub.cursor.clone()})
+        sub.last = now
+    }
+    let frames = st.server.take_stream_frames(sub.sid)
+    out.push_bytes(frames.bytes.view_of())
+    if frames.finished { .Done } else if frames.bytes.is_empty() { .Wait } else { .More }
+}
+layer Exchange(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: std.sync.Channel<Notice>): http.Exchange needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        mcp.http.register_routes(mut b,"/mcp",1,2,3)?
+        b.add(.Post,"/github",4)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) { return .Reply(ans.clone()) }
+        std.sync.Shared.with_mutex<State,http.Outcome>(state) { mut st =>
+            try { respond(mut st,config,queue,meta.request_id,req)? } catch { _ => http.Outcome.Reply(http.Response.status(500)) }
+        }
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex<State,http.PullStep>(state) { mut st =>
+            try { stream(mut st,meta.request_id,mut out)? } catch { _ => http.PullStep.Abort }
+        }
+    }
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex<State,()>(state) { mut st =>
+            if st.streams.remove(meta.request_id) is .Some(sub) { let _ = st.server.disconnect(sub.sid) }
+        }
+    }
+}

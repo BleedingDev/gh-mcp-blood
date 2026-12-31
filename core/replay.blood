@@ -1,0 +1,61 @@
+namespace digest
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+struct Label { job_id: str, completed_at: str, sha256: str, anchor: Option<str>, group: str }
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+struct Cohort { run_id: str, attempt: u64, job_count: u64, failures: Vec<Label> }
+@derive(std.Json)
+struct Census { id: u64, run_id: u64, run_attempt: u64, conclusion: str, completed_at: str }
+fn replay(dir: str) needs { std.sys.Fs,std.sys.Stdio } fails { Issue,std.sys.IoError,std.json.Bad } {
+    let file = std.sys.Fs.read_regular_bounded("$dir/cases.json",1048576)?
+    if std.enc.hex_32(std.crypto.sha256(file)) != "523aa2f8f50a3e4e7c2af5b1dc8690f6fd70f67647b5169ffdaf362ea61b7f47" { fail Issue.Corpus }
+    let runs = std.json.decode<Vec<Cohort>>(file.into_str_lossy())?
+    let total = 0u64
+    let primary = 0u64
+    let matched = 0u64
+    let bytes = 0u64
+    let raw = 0u64
+    for run in runs {
+        let census = std.sys.Fs.read_regular_bounded("$dir/${run.run_id}.json",MAX_INPUT)?
+        let jobs = std.json.decode<Vec<Census>>(census.into_str_lossy())?
+        let ids: Set<u64> = Set.new()
+        let failed = 0u64
+        for job in jobs {
+            if "${job.run_id}" != run.run_id || job.run_attempt != run.attempt || ids.contains(job.id) { fail Issue.Corpus }
+            ids.insert(job.id)
+            if job.conclusion == "failure" {
+                failed += 1
+                if !run.failures.any({ f => f.job_id == "${job.id}" && f.completed_at == job.completed_at }) { fail Issue.Corpus }
+            }
+        }
+        if jobs.len() != run.job_count || failed != run.failures.len() { fail Issue.Corpus }
+        let classes: std.BTreeMap<str,str> = std.BTreeMap.new()
+        let groups: std.BTreeMap<str,str> = std.BTreeMap.new()
+        for f in run.failures {
+            let log = std.sys.Fs.read_regular_bounded("$dir/logs/${f.job_id}",MAX_INPUT)?
+            if std.enc.hex_32(std.crypto.sha256(log)) != f.sha256 { fail Issue.Corpus }
+            let result = render(scan(log,false),false)
+            if result.len()+1 > MAX_OUTPUT { fail Issue.Corpus }
+            total += 1
+            let .Some(anchor) = f.anchor else { continue }
+            primary += 1
+            bytes += result.len()+1
+            raw += log.len()
+            let d = std.json.decode<Digest>(result)?
+            for entry in d.findings {
+                if !entry.location.contains(anchor) && !entry.message.contains(anchor) { continue }
+                matched += 1
+                let fp = signature(entry)
+                if classes.get_view(fp) is .Some(group) && group != f.group { fail Issue.Corpus }
+                if groups.get_view(f.group) is .Some(prior) && prior != fp { fail Issue.Corpus }
+                classes.insert(fp.clone(),f.group.clone())
+                groups.insert(f.group.clone(),fp.clone())
+                break
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${runs.len()} runs, $total logs, $matched/$primary primary matches, $raw raw bytes -> $bytes digest bytes\n")?
+    if runs.len() != 9 || total != 67 || primary != 58 || matched*10 < primary*9 || bytes*50 >= raw { fail Issue.Corpus }
+}
