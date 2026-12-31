@@ -1,0 +1,19 @@
+name: Webhook delivery test
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Intentionally fail a job to test the monitor (type fail)'
+        required: true
+        type: string
+permissions: {}
+jobs:
+  diagnostic:
+    if: inputs.confirm == 'fail'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Emit a known diagnostic
+        run: |
+          echo '::error::Monitor delivery test'
+          exit 1

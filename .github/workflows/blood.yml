@@ -1,0 +1,97 @@
+name: Blood
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - platform: macos-arm64
+            runner: macos-15
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned Blood compiler
+        shell: bash
+        env:
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          version=$(cat .blood-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="blood-$version-$PLATFORM.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Verify the package and run the test suite
+        run: |
+          blood --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check
+          blood lint
+          blood test
+      - name: Build and exercise the release executable
+        run: |
+          mkdir dist
+          blood build --release -o dist/gh-mcp-blood
+          dist/gh-mcp-blood demo
+          tar -czf "gh-mcp-blood-$PLATFORM.tar.gz" -C dist gh-mcp-blood
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gh-mcp-blood-${{ matrix.platform }}
+          path: gh-mcp-blood-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: gh-mcp-blood-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the tested binaries and checksums
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          files=(gh-mcp-blood-{linux-x86_64,linux-arm64,macos-arm64}.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "gh-mcp-blood $TAG" --generate-notes \
+            --notes 'Native binaries for macOS Apple Silicon and Linux x86-64/ARM64. Verify the archive against SHA256SUMS, extract it, and run ./gh-mcp-blood --help. Blood is pre-alpha; use only behind a trusted HTTPS proxy.' \
+            "${files[@]}" SHA256SUMS
