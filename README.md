@@ -2,6 +2,10 @@
 
 Offline implementation and timing gate for push-first GitHub Actions triage. No automatic registration, GitHub writes, agent launches or background jobs. This is not yet a live MCP server or T3 integration.
 
+## T3 Code skill
+
+The [t3-ci skill](skills/t3-ci/SKILL.md) tells agents to use T3 Code’s built-in PR watch instead of polling GitHub or setting timers. It works without the Blood server. It does not subscribe to standalone GitHub Actions runs.
+
 ## Run locally
 
 Use Blood 0.0.28 and Bun 1.4.5. From this directory:
