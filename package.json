@@ -4,7 +4,13 @@
   "type": "module",
   "scripts": {
     "build": "mkdir -p .local && cd core && blood build -o ../.local/digest",
-    "test": "bun test tests",
-    "replay": "bun replay/main.ts"
+    "test": "bun run build && bun test tests",
+    "replay": "bun replay/main.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "bun run typecheck && (cd core && blood test && blood check && blood lint) && bun run test"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "5.9.3"
   }
 }

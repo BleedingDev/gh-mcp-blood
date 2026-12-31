@@ -58,6 +58,7 @@ export function signature(f: Finding) {
 export function extract(executable: string, log: Uint8Array) {
   const proc = Bun.spawnSync([executable], {
     stdin: log,
+    env: {},
     stdout: "pipe",
     stderr: "pipe",
     timeout: 8000,
