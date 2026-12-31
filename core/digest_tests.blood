@@ -1,0 +1,122 @@
+namespace digest
+
+priv fn run(log: str) -> str {
+    render(scan(log, false), false)
+}
+
+priv fn one(kind: str, location: str, message: str) -> str {
+    "{\"findings\":[{\"kind\":\"$kind\",\"location\":\"$location\",\"message\":\"$message\"}],\"truncated\":false}"
+}
+
+const NONE: str = "{\"findings\":[],\"truncated\":false}"
+
+test "typescript forms agree, through BOM, timestamp, ANSI and task labels" {
+    let want = one("typescript", "src/a.ts:1:2", "TS2322: Type 'x' is bad.")
+    for line in [
+        "\u{feff}2026-01-02T03:04:05.1234567Z \x1b[31msrc/a.ts(1,2)\x1b[0m: error TS2322: Type 'x' is bad.\r\n",
+        "2026-01-02T03:04:05Z ##[error]src/a.ts(1,2): error TS2322: Type 'x' is bad.",
+        "TypecheckFailed: src/a.ts(1,2): error TS2322: Type 'x' is bad.",
+        "@acme/web:typecheck: src/a.ts:1:2 - error TS2322: Type 'x' is bad.",
+        "/home/runner/work/r/r/src/a.ts(1,2): error TS2322: Type 'x' is bad.",
+    ] {
+        std.r#test.assert_eq(line, run(line), want)
+    }
+    assert run("error TS5083: Cannot read file.") == one("typescript", "", "TS5083: Cannot read file.")
+}
+
+test "annotations keep position and text, and drop process wrappers" {
+    assert run("##[error]src/b.ts:179:9: Unexpected any") == one("annotation", "src/b.ts:179:9", "Unexpected any")
+    assert run("##[error]Coverage 71% is below 80%") == one("annotation", "", "Coverage 71% is below 80%")
+    assert run("##[error]Process completed with exit code 1.\n##[error]Error: Command failed: pnpm test\n##[error]The operation was canceled.\n ELIFECYCLE  Command failed with exit code 2.") == NONE
+}
+
+test "rstest tree and summary report one failure once" {
+    let log = " ✓ tests/ok.test.ts (2)\n ✗ tests/a.test.ts (1) 30ms\n   ✓ fine\n   ✗ suite > adds (12ms)\n     expected 1 to be 2 // Object.is equality\n\n FAIL  tests/a.test.ts > suite > adds\nAssertionError: expected 1 to be 2 // Object.is equality\n ❯ tests/a.test.ts:12:3\n##[error]AssertionError: expected 1 to be 2 // Object.is equality\n"
+    assert run(log) == one("test", "tests/a.test.ts", "suite > adds: expected 1 to be 2 // Object.is equality")
+}
+
+test "rstest header with a nearby assertion, a named test without one, and a bare header" {
+    assert run("✗ tests/a.test.ts (1)\n\n  AssertionError: no rows") == one("test", "tests/a.test.ts", "no rows")
+    assert run("✗ tests/a.test.ts (1)\n  ✗ loads") == one("test", "tests/a.test.ts", "loads")
+    assert run("FAIL tests/a.test.ts") == one("test", "tests/a.test.ts", "test file failed")
+}
+
+test "jest expected and received lines join" {
+    let log = "FAIL src/a.test.ts\n  ● math › adds\n\n    expect(received).toBe(expected)\n\n    Expected: 2\n    Received: 1\n"
+    assert run(log) == one("test", "src/a.test.ts", "math > adds: Expected: 2; Received: 1")
+}
+
+test "assertion outside a test takes its position from the first user frame" {
+    let log = "AssertionError [ERR_ASSERTION]: nope\n    at ok (node:assert:1:2)\n    at run (/home/runner/work/r/r/scripts/x.mjs:4:5)\n"
+    assert run(log) == one("assertion", "scripts/x.mjs:4:5", "nope")
+}
+
+test "named errors keep their name and path; bare and wrapper errors do not count" {
+    assert run("ModuleEntrypointBoundaryError: packages/x/src/i.ts: imports internals") == one("named_error", "packages/x/src/i.ts", "ModuleEntrypointBoundaryError: imports internals")
+    assert run("Error: something\nExecaError: Command failed with exit code 1: tsc") == NONE
+}
+
+test "esbuild errors take the importing position that follows" {
+    let log = "✘ [ERROR] No matching export in \"packages/a.ts\" for import \"fn\"\n\n    src/x.ts:3:9:\n      3 │ import { fn } from 'a'\n"
+    assert run(log) == one("esbuild", "src/x.ts:3:9", "No matching export in \\\"packages/a.ts\\\" for import \\\"fn\\\"")
+}
+
+test "command echoes are ignored but the output after them is not" {
+    let log = "##[group]Run node check.js\nFooError: echoed: script\n##[endgroup]\n[command]/usr/bin/x FooError: no\n$ BarError: no\nRealError: yes"
+    assert run(log) == one("named_error", "", "RealError: yes")
+}
+
+test "lines that may carry credentials are dropped, type errors that mention them are not" {
+    for line in [
+        "##[error]bad token=abc123", "##[error]login *** refused", "FooError: {\"password\": \"hunter2\"}",
+        "##[error]fetch https://u:p@host/x failed", "FooError: Authorization: Bearer abc",
+        "##[error]key ghp_abc", "FooError: got aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3",
+    ] {
+        std.r#test.assert_eq(line, run(line), NONE)
+    }
+    assert run("a.ts(1,1): error TS2339: Property 'token' does not exist on type '{ secret: string; }'.").contains("TS2339")
+}
+
+test "a flood of one kind keeps other kinds, both ends of the log, and the byte limit" {
+    let log = ""
+    for i in 0..2000 {
+        log.push("src/f$i.ts(1,1): error TS1: \"quoted\" žluť $i\n")
+        if i == 1000 {
+            log.push("MiddleError: only once\n")
+        }
+    }
+    let out = run(log)
+    assert out.len() < MAX_OUTPUT
+    assert out.ends_with("\"truncated\":true}")
+    assert out.contains("src/f0.ts") && out.contains("src/f1999.ts") && out.contains("MiddleError")
+    assert std.json.decode<Digest>(out)?.findings.len() > 10
+}
+
+test "long messages are clipped on a character boundary" {
+    let long = "##[error]x"
+    for _ in 0..600 {
+        long.push("ž")
+    }
+    let out = std.json.decode<Digest>(run(long))?
+    assert out.truncated && out.findings[0].message.len() <= MAX_MESSAGE && out.findings[0].message.len() > 470
+}
+
+test "invalid bytes and empty input still give valid output" {
+    assert run("") == NONE
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("##[error]bad ")
+    raw.push_byte(255)
+    raw.push_byte(0)
+    raw.push_byte(27)
+    assert std.json.decode<Digest>(render(scan(raw, false), false))?.findings.len() == 1
+}
+
+test "input past the cap is cut and its partial last line skipped" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("OneError: a\nTwoError: b\n")
+        let input = read_bounded(20)?
+        assert input.1 && input.0.len() == 20
+        let out = render(scan(input.0, input.1), input.1)
+        assert out.contains("OneError") && !out.contains("TwoErr") && out.contains("\"truncated\":true")
+    }
+}

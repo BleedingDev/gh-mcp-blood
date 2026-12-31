@@ -1,0 +1,25 @@
+/// Reads one raw GitHub Actions job log on stdin and writes a bounded JSON digest to stdout.
+namespace digest
+
+/// Input past this many bytes is left unread and reported as truncation.
+pub const MAX_INPUT: u64 = 26_214_400
+
+/// Reads until end of input or just past `cap`; the flag says whether bytes were cut.
+pub fn read_bounded(cap: u64) -> (std.bytes.Bytes, bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while input.len() <= cap {
+        if std.sys.Stdio.read_in(mut input)? == 0 {
+            return (input, false)
+        }
+    }
+    input.truncate(cap)
+    (input, true)
+}
+
+/// Digests stdin as one JSON line.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = read_bounded(MAX_INPUT)?
+    let out = render(scan(input.0, input.1), input.1)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+}

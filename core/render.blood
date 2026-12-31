@@ -1,0 +1,137 @@
+/// Deduplicates findings and fits a cross-section of them into the output budget.
+namespace digest
+
+/// The whole output, JSON syntax and final newline included.
+pub const MAX_OUTPUT: u64 = 4096
+const MAX_MESSAGE: u64 = 480
+const MAX_LOCATION: u64 = 240
+
+@derive(std.Json)
+struct Entry {
+    kind: str
+    location: str
+    message: str
+}
+
+@derive(std.Json)
+struct Digest {
+    findings: Vec<Entry>
+    truncated: bool
+}
+
+pub fn Finding.message(f: Finding) -> str {
+    if f.body.is_empty() {
+        return if f.title.is_empty() { "test file failed" } else { f.title.clone() }
+    }
+    if f.title.is_empty() { f.body.clone() } else { "${f.title}: ${f.body}" }
+}
+
+/// Drops repeats: exact ones, and vaguer reports of a failure that is also reported in full.
+priv fn distinct(all: Vec<Finding>) -> Vec<Finding> {
+    let known: Set<str> = Set.new()
+    for f in all {
+        if !f.path.is_empty() {
+            known.insert("file\n${f.path}\n${!f.title.is_empty() || !f.body.is_empty()}")
+            if !f.body.is_empty() {
+                known.insert("test\n${f.path}\n${f.title}")
+                known.insert("body\n${f.body}")
+                if f.kind == .Test {
+                    known.insert("cause\n${f.path}\n${f.body}")
+                }
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Finding> = []
+    for f in all {
+        let vague = if f.kind == .Test {
+            if f.title.is_empty() && f.body.is_empty() {
+                known.contains("file\n${f.path}\ntrue")
+            } else {
+                f.body.is_empty() && known.contains("test\n${f.path}\n${f.title}")
+            }
+        } else if f.path.is_empty() {
+            known.contains("body\n${f.body}")
+        } else {
+            known.contains("cause\n${f.path}\n${f.body}")
+        }
+        if !vague && seen.insert("${f.path}${f.at}\n${f.message()}") {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+/// Indices of `all` in serving order: kinds take turns, new files come before repeats, and each
+/// kind alternates between the start and the end of the log.
+priv fn serving_order(all: Vec<Finding>) -> Vec<u64> {
+    let files: Set<str> = Set.new()
+    let fresh: Vec<Vec<u64>> = [[], [], [], [], [], []]
+    let repeat: Vec<Vec<u64>> = [[], [], [], [], [], []]
+    for i in 0..all.len() {
+        for k in 0..KINDS.len() {
+            if all[i].kind == KINDS[k] {
+                if files.insert("$k\n${all[i].path}") {
+                    fresh[k].push(i)
+                } else {
+                    repeat[k].push(i)
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for turn in 0..all.len() {
+        for k in 0..KINDS.len() {
+            if turn < fresh[k].len() {
+                out.push(fresh[k][from_both_ends(turn, fresh[k].len())])
+            } else if turn - fresh[k].len() < repeat[k].len() {
+                out.push(repeat[k][from_both_ends(turn - fresh[k].len(), repeat[k].len())])
+            }
+        }
+    }
+    out
+}
+
+/// The `turn`th index of `0, n-1, 1, n-2, ..`.
+priv fn from_both_ends(turn: u64, n: u64) -> u64 {
+    if turn % 2 == 0 { turn / 2 } else { n - 1 - turn / 2 }
+}
+
+priv fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { s[..s.floor_char_boundary(max)].clone() }
+}
+
+/// One line of JSON, at most `MAX_OUTPUT - 1` bytes, with the chosen findings in log order.
+pub fn render(found: Vec<Finding>, cut: bool) -> str {
+    let all = distinct(found)
+    let room = MAX_OUTPUT - 1 - std.json.encode(Digest { findings: [], truncated: false }).len()
+    let truncated = cut
+    let chosen: Vec<(u64, Entry)> = []
+    for i in serving_order(all) {
+        let f = all[i].clone()
+        let message = f.message()
+        let location = "${f.path}${f.at}"
+        let entry = Entry {
+            kind: f.kind.label(),
+            location: clip(location, MAX_LOCATION),
+            message: clip(message, MAX_MESSAGE),
+        }
+        let size = std.json.encode(entry).len() + 1
+        if size > room {
+            truncated = true
+            if room < 64 {
+                break
+            }
+        } else {
+            room -= size
+            truncated = truncated || message.len() > MAX_MESSAGE || location.len() > MAX_LOCATION
+            chosen.push((i, entry))
+        }
+    }
+    chosen.sort_by { a, b => a.0.cmp(b.0) }
+    let findings: Vec<Entry> = []
+    for c in chosen {
+        findings.push(c.1.clone())
+    }
+    std.json.encode(Digest { findings, truncated })
+}

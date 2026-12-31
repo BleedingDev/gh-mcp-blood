@@ -1,0 +1,360 @@
+/// Finds failure diagnostics in a log, line by line.
+namespace digest
+
+/// How many lines after a test header or an error its details may still arrive.
+const REACH: u64 = 20
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Typescript
+    Esbuild
+    Test
+    Assertion
+    NamedError
+    Annotation
+}
+
+/// Every kind, in the order `render` serves them.
+pub const KINDS: [Kind; 6] = [.Typescript, .Esbuild, .Test, .Assertion, .NamedError, .Annotation]
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Typescript => "typescript"
+        .Esbuild => "esbuild"
+        .Test => "test"
+        .Assertion => "assertion"
+        .NamedError => "named_error"
+        .Annotation => "annotation"
+    }
+}
+
+/// One diagnostic. `title` is the failing test's name; `body` is empty when no cause was seen.
+pub struct Finding {
+    pub kind: Kind
+    pub path: str = ""
+    pub at: str = ""
+    pub title: str = ""
+    pub body: str = ""
+}
+
+struct Scan {
+    found: Vec<Finding>
+    /// The finding still collecting details, and the line it was last extended on.
+    pending: Option<Finding> = .None
+    touched: u64 = 0
+    /// The test file whose results are being printed.
+    file: str = ""
+    file_line: u64 = 0
+    in_command: bool = false
+}
+
+priv fn flush(mut s: Scan) {
+    let done = std.mem.replace(mut s.pending, .None)
+    match move done {
+        .Some(f) => s.found.push(f)
+        .None => {}
+    }
+}
+
+priv fn open_pending(mut s: Scan, move f: Finding, line: u64) {
+    flush(mut s)
+    s.pending = .Some(f)
+    s.touched = line
+}
+
+/// Runner, package-manager and process wrappers that say a step failed but not why.
+priv fn is_boilerplate(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for phrase in [
+        "process completed with exit code", "failed with exit code", "exited with code", "command failed",
+        "elifecycle", "err_pnpm_recursive", "npm err", "operation was canceled", "exit status",
+        "no files were found with the provided path", "unable to process file command",
+    ] {
+        if low.contains(phrase) {
+            return true
+        }
+    }
+    low.starts_with("found ") && low.contains(" error")
+}
+
+/// Drops a task runner's `package:task: ` label.
+priv fn without_task_label(s: str) -> str {
+    let (word, rest) = first_word(s)
+    if !word.ends_with(":") || word.contains("://") || rest.is_empty() {
+        return s.clone()
+    }
+    let inner = word[..word.len() - 1]
+    let colon = inner.find(":") ?? return s.clone()
+    if colon == 0 || parse_place(word).is_some() || inner[colon + 1..].is_empty() { s.clone() } else { rest }
+}
+
+/// Reads `path(1,2): error TS1234: text`, its `path:1:2 - error` form, or a bare `error TS1234: text`.
+priv fn typescript(s: str) -> Option<Finding> {
+    let at = s.find("error TS") ?? return .None
+    if at > 0 && s.byte(at - 1) != ' ' {
+        return .None
+    }
+    let code = at + 8
+    let end = digits_from(s, code)
+    if end == code || end >= s.len() || s.byte(end) != ':' {
+        return .None
+    }
+    let before = std.text.trim_matches(s[..at].clone(), "- ")
+    let body = s[at + 6..].clone()
+    match parse_place(last_word(before)) {
+        .Some(p) => .Some(Finding { kind: .Typescript, path: p.path.clone(), at: p.at.clone(), body })
+        .None => if before.is_empty() { .Some(Finding { kind: .Typescript, body }) } else { .None }
+    }
+}
+
+/// Splits `SomeError: text` or `SomeError [CODE]: text`; a bare `Error:` names nothing.
+priv fn named_error(s: str) -> Option<(str, str)> {
+    let colon = s.find(": ") ?? return .None
+    let end = if s[..colon].ends_with("]") { s.find(" [") ?? colon } else { colon }
+    let name = s[..end].clone()
+    if name.is_empty() || name.len() > 100 || name.byte(0) < 'A' || name.byte(0) > 'Z' && !name.contains(".") {
+        return .None
+    }
+    for i in 0..name.len() {
+        if !is_word_byte(name.byte(i)) && name.byte(i) != '_' && name.byte(i) != '.' {
+            return .None
+        }
+    }
+    for suffix in ["Error", "Exception", "Failed", "Failure"] {
+        if name.ends_with(suffix) && name.len() > suffix.len() {
+            return .Some((name, s[colon + 2..].trim()))
+        }
+    }
+    .None
+}
+
+/// A diagnostic for an error printed outside any test's output.
+priv fn error_finding(name: str, text: str) -> Finding {
+    if name == "AssertionError" {
+        return Finding { kind: .Assertion, body: text.clone() }
+    }
+    let (word, rest) = first_word(text)
+    if word.ends_with(":") && !rest.is_empty() && parse_place(word) is .Some(p) {
+        return Finding { kind: .NamedError, path: p.path.clone(), at: p.at.clone(), body: "$name: $rest" }
+    }
+    Finding { kind: .NamedError, body: "$name: $text" }
+}
+
+/// Reads the text of an explicit `##[error]` line.
+priv fn annotation(text: str) -> Option<Finding> {
+    let s = without_prefix(text, "Error: ")
+    if s.is_empty() || is_boilerplate(s) {
+        return .None
+    }
+    if named_error(s) is .Some(e) {
+        return .Some(error_finding(e.0, e.1))
+    }
+    let (word, rest) = first_word(s)
+    if word.ends_with(":") && !rest.is_empty() && parse_place(word) is .Some(p) {
+        if is_boilerplate(rest) {
+            return .None
+        }
+        let body = without_prefix(without_prefix(rest, "Error: "), "AssertionError: ")
+        return .Some(Finding { kind: .Annotation, path: p.path.clone(), at: p.at.clone(), body })
+    }
+    .Some(Finding { kind: .Annotation, body: s })
+}
+
+/// The text after a failed-result mark.
+priv fn after_mark(s: str) -> Option<str> {
+    for mark in ["✗ ", "✘ ", "× ", "✕ ", "✖ ", "● "] {
+        if s.starts_with(mark) {
+            return .Some(s[mark.len()..].trim())
+        }
+    }
+    .None
+}
+
+priv fn is_test_file(word: str) -> bool {
+    is_path(word) && (word.contains(".test.") || word.contains(".spec.") || word.contains("_test.") || word.contains("_spec."))
+}
+
+/// `name` without a trailing `(12ms)`, `[12ms]`, `12ms` or `(3)`.
+priv fn without_duration(name: str) -> str {
+    let word = last_word(name)
+    let core = std.text.trim_matches(word, "()[]")
+    let digits = core.replace(".", "")
+    let end = digits_from(digits, 0)
+    let unit = digits[end..]
+    let timed = end > 0 && (unit == "ms" || unit == "s" || unit.is_empty() && core.len() < word.len())
+    if timed { name[..name.len() - word.len()].trim() } else { name.clone() }
+}
+
+/// Reads a failing test file header: `FAIL path > test`, or a mark followed by a test file.
+priv fn test_header(s: str) -> Option<Finding> {
+    let text = if s.starts_with("FAIL ") { s[5..].trim() } else { after_mark(s) ?? return .None }
+    let (word, rest) = first_word(text)
+    if !is_test_file(word) && (word.starts_with("[") || word.starts_with("|")) {
+        let next = first_word(rest)
+        word = next.0.clone()
+        rest = next.1.clone()
+    }
+    if !is_test_file(word) {
+        return .None
+    }
+    let title = if rest.starts_with("> ") { without_duration(rest[2..].trim()) } else { "" }
+    .Some(Finding { kind: .Test, path: relative_path(word), title })
+}
+
+/// The assertion or error text a test runner prints under a failing test.
+priv fn test_cause(line: str) -> Option<str> {
+    let s = without_prefix(without_prefix(line, "→ "), "• ")
+    if named_error(s) is .Some(e) {
+        return .Some(if e.0 == "AssertionError" { e.1.clone() } else { s.clone() })
+    }
+    for prefix in ["Error: ", "AssertionError: "] {
+        if s.starts_with(prefix) && s.len() > prefix.len() {
+            return .Some(s[prefix.len()..].trim())
+        }
+    }
+    if s.starts_with("expected ") || s.starts_with("Expected: ") { .Some(s) } else { .None }
+}
+
+/// The user-code position in a `❯ path:1:2` or `at fn (path:1:2)` stack frame.
+priv fn frame_place(s: str) -> Option<Place> {
+    if !s.starts_with("at ") && !s.starts_with("❯ ") || s.contains("node_modules") || s.contains("node:") {
+        return .None
+    }
+    let place = parse_place(std.text.trim_matches(last_word(s), "()")) ?? return .None
+    if place.at.is_empty() { .None } else { .Some(place) }
+}
+
+/// Offers `line` to the pending finding; true when it was a detail of it.
+priv fn extend_pending(mut s: Scan, line: str) -> bool {
+    let .Some(f) = s.pending.clone() else { return false }
+    if f.kind == .Test {
+        if f.body.starts_with("Expected: ") {
+            if line.starts_with("Received: ") {
+                f.body.push("; $line")
+                s.pending = .Some(f)
+                flush(mut s)
+                return true
+            }
+            return false
+        }
+        let cause = test_cause(line) ?? return false
+        f.body = cause
+        let more = f.body.starts_with("Expected: ")
+        s.pending = .Some(f)
+        if !more {
+            flush(mut s)
+        }
+        return true
+    }
+    let found = if f.kind == .Esbuild && line.ends_with(":") { parse_place(line) } else { frame_place(line) }
+    let .Some(place) = found else { return false }
+    f.path = place.path.clone()
+    f.at = place.at.clone()
+    s.pending = .Some(f)
+    flush(mut s)
+    true
+}
+
+/// Records `f`, holding it for a stack frame when it has no position yet.
+priv fn record(mut s: Scan, move f: Finding, line: u64) {
+    if f.path.is_empty() && f.kind != .Typescript {
+        open_pending(mut s, f, line)
+    } else {
+        s.found.push(f)
+    }
+}
+
+priv fn step(mut s: Scan, raw: str, n: u64) {
+    if s.pending.is_some() && n - s.touched > REACH {
+        flush(mut s)
+    }
+    if raw.starts_with("##[group]") {
+        s.in_command = raw.starts_with("##[group]Run ")
+        return
+    }
+    if raw.starts_with("##[endgroup]") {
+        s.in_command = false
+        return
+    }
+    let annotated = raw.starts_with("##[error]")
+    if annotated {
+        s.in_command = false
+    }
+    if s.in_command || raw.is_empty() || raw.starts_with("[command]") || raw.starts_with("##[") && !annotated {
+        return
+    }
+    for echo in ["$ ", "> ", "+ "] {
+        if raw.starts_with(echo) {
+            return
+        }
+    }
+    if is_sensitive(raw) {
+        return
+    }
+    let line = without_task_label(without_prefix(raw, "##[error]"))
+    if typescript(line) is .Some(f) {
+        s.found.push(f.clone())
+        return
+    }
+    if test_header(line) is .Some(f) {
+        s.file = f.path.clone()
+        s.file_line = n
+        open_pending(mut s, f.clone(), n)
+        return
+    }
+    if line.starts_with("✓ ") {
+        if is_test_file(first_word(line[4..]).0) {
+            s.file = ""
+        }
+        return
+    }
+    let marked = after_mark(line)
+    if marked is .Some(text) && text.starts_with("[ERROR] ") {
+        open_pending(mut s, Finding { kind: .Esbuild, body: text[8..].trim() }, n)
+        return
+    }
+    if marked is .Some(name) && !s.file.is_empty() && n - s.file_line <= REACH * 2 {
+        s.file_line = n
+        let title = without_duration(name).replace(" › ", " > ")
+        let bare = match s.pending {
+            .Some(p) => p.kind == .Test && p.title.is_empty() && p.body.is_empty()
+            .None => false
+        }
+        if bare {
+            s.pending = .None
+        }
+        let path = s.file.clone()
+        open_pending(mut s, Finding { kind: .Test, path, title }, n)
+        return
+    }
+    if extend_pending(mut s, line) {
+        return
+    }
+    if annotated {
+        if annotation(line) is .Some(f) {
+            record(mut s, f.clone(), n)
+        }
+        return
+    }
+    let text = without_prefix(marked ?? line, "Uncaught ")
+    if named_error(text) is .Some(e) && !is_boilerplate(text) {
+        record(mut s, error_finding(e.0, e.1), n)
+    }
+}
+
+/// Every diagnostic in `log`, in log order. A `cut` log's last line is partial and is skipped.
+pub fn scan(log: [u8], cut: bool) -> Vec<Finding> {
+    let s = Scan { found: [] }
+    let from: u64 = 0
+    let n: u64 = 0
+    while from < log.len() {
+        let end = std.bytes.find_byte(log, from, log.len(), '\n')
+        if !(cut && end == log.len()) {
+            step(mut s, clean_line(log[from..end]), n)
+        }
+        from = end + 1
+        n += 1
+    }
+    flush(mut s)
+    std.mem.take(mut s.found)
+}
