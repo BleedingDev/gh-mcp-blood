@@ -43,8 +43,15 @@ export function signature(f: Finding) {
       .replace(/\b(pid[=: ]+)\d+\b/gi, "$1#")
       .replace(/\s+/g, " ")
       .trim();
+  const missingExport =
+    f.kind === "esbuild" &&
+    /^No matching export in "[^"]+" for import "[^"]+"$/.test(f.message);
   return sha(
-    JSON.stringify([f.kind, normalize(f.location), normalize(f.message)]),
+    JSON.stringify([
+      f.kind,
+      missingExport ? "" : normalize(f.location),
+      normalize(f.message),
+    ]),
   );
 }
 

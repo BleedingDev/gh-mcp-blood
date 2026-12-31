@@ -32,3 +32,15 @@ test("only ephemeral context normalizes; diagnostics preserve test path and asse
     signature({ ...item, message: "expected 3, got 5 pid=123" }),
   );
 });
+
+test("esbuild missing-export identity uses exported module and symbol rather than importing site", () => {
+  const a = {
+    kind: "esbuild",
+    location: "src/a.ts:1:2",
+    message: 'No matching export in "shared.ts" for import "fn"',
+  };
+  expect(signature(a)).toEqual(signature({ ...a, location: "src/b.ts:3:4" }));
+  expect(signature(a)).not.toEqual(
+    signature({ ...a, message: a.message.replace("fn", "other") }),
+  );
+});

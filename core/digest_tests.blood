@@ -120,3 +120,15 @@ test "input past the cap is cut and its partial last line skipped" {
         assert out.contains("OneError") && !out.contains("TwoErr") && out.contains("\"truncated\":true")
     }
 }
+
+test "compiler and policy diagnostics survive runner prefixes" {
+    assert run("[12:10:33.124] ERROR (#4): BoundaryError: src/api.ts: invalid export") == one("named_error", "src/api.ts", "BoundaryError: invalid export")
+    assert run("src/db.ts:15: direct import is forbidden") == one("annotation", "src/db.ts:15", "direct import is forbidden")
+    assert run("API boundary check failed:\n- src/module.ts: missing declaration\n##[error]pnpm check") == one("annotation", "src/module.ts", "missing declaration")
+    assert run("- src/module.ts: just a list") == NONE
+    assert run("FAIL   chromium  tests/e2e/login.spec.ts > signs in") == one("test", "tests/e2e/login.spec.ts", "signs in")
+}
+
+test "routine database migrations and warnings are not primary diagnostics" {
+    assert run("psql:/home/runner/work/a/a/migration.sql:15: NOTICE: relation exists\nlib/a.ts:44: warning: unused import") == NONE
+}
