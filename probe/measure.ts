@@ -27,24 +27,18 @@ async function bounded(response: Response, limit: number) {
   return Buffer.concat(chunks, size);
 }
 // Credentials are sent only to api.github.com. No automatic redirect or log URL retention.
-export function sampler(
-  target: Target,
-  token: string,
-  executable: string,
-  get: Get = fetch,
-) {
+export function actions(repository: string, token: string, get: Get = fetch) {
   if (!token) throw Error("missing read-only installation token");
-  const runs = new Map<string, boolean>();
   let pausedUntil = 0;
   const api = async (path: string, signal: AbortSignal) => {
     if (Date.now() < pausedUntil) throw Error("probe paused");
     const res = await get(
-      `https://api.github.com/repos/${target.repository}/actions/${path}`,
+      `https://api.github.com/repos/${repository}/actions/${path}`,
       {
         headers: {
           authorization: `Bearer ${token}`,
           accept: "application/vnd.github+json",
-          "user-agent": "gh-mcp-blood-probe",
+          "user-agent": "gh-mcp-blood",
         },
         signal,
         redirect: "manual",
@@ -63,6 +57,35 @@ export function sampler(
     }
     return res;
   };
+  async function log(jobId: number, signal: AbortSignal) {
+    const redirect = await api(`jobs/${jobId}/logs`, signal);
+    if (redirect.status !== 302) throw Error("log download unavailable");
+    const url = new URL(redirect.headers.get("location") ?? "");
+    if (
+      url.protocol !== "https:" ||
+      url.port ||
+      url.username ||
+      url.password ||
+      !url.hostname.endsWith(".blob.core.windows.net")
+    )
+      throw Error("log download unavailable");
+    const log = await bounded(
+      await get(url.href, { redirect: "error", signal }),
+      LIMIT,
+    );
+    return log;
+  }
+  return { api, log };
+}
+
+export function sampler(
+  target: Target,
+  token: string,
+  executable: string,
+  get: Get = fetch,
+) {
+  const { api, log } = actions(target.repository, token, get);
+  const runs = new Map<string, boolean>();
   return async (job: Sample): Promise<Outcome> => {
     const key = `${job.run}:${job.attempt}:${job.head}`;
     const signal = AbortSignal.timeout(12000);
@@ -99,22 +122,8 @@ export function sampler(
     }
     if (!runs.get(key)) return "excluded";
     try {
-      const redirect = await api(`jobs/${job.job}/logs`, signal);
-      if (redirect.status !== 302) return "unavailable";
-      const url = new URL(redirect.headers.get("location") ?? "");
-      if (
-        url.protocol !== "https:" ||
-        url.port ||
-        url.username ||
-        url.password ||
-        !url.hostname.endsWith(".blob.core.windows.net")
-      )
-        return "unavailable";
-      const log = await bounded(
-        await get(url.href, { redirect: "error", signal }),
-        LIMIT,
-      );
-      return extract(executable, log).digest.findings.length
+      const bytes = await log(job.job, signal);
+      return extract(executable, bytes).digest.findings.length
         ? "candidate"
         : "unknown";
     } catch {

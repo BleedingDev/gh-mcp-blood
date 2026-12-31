@@ -26,6 +26,40 @@ const integer = (n: unknown): n is number =>
 const reply = (status: number) => new Response(null, { status });
 export const BODY_LIMIT = 2 * 1024 * 1024;
 
+export async function signedDelivery(request: Request, secret: string) {
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/github")
+    return reply(404);
+  const sig = request.headers.get("x-hub-signature-256");
+  if (!sig || !/^sha256=[0-9a-f]{64}$/.test(sig)) return reply(401);
+  if (Number(request.headers.get("content-length")) > BODY_LIMIT)
+    return reply(413);
+  const body = new Uint8Array(await request.arrayBuffer());
+  if (body.length > BODY_LIMIT) return reply(413);
+  if (
+    !timingSafeEqual(
+      createHmac("sha256", secret).update(body).digest(),
+      Buffer.from(sig.slice(7), "hex"),
+    )
+  )
+    return reply(401);
+  const delivery = request.headers.get("x-github-delivery");
+  if (
+    !delivery ||
+    !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(delivery)
+  )
+    return reply(400);
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(body),
+    );
+  } catch {
+    return reply(400);
+  }
+  if (!payload || typeof payload !== "object") return reply(400);
+  return { delivery, payload, event: request.headers.get("x-github-event") };
+}
+
 // A measurement inbox, not a notification service. No logs, credentials or
 // untrusted job names are stored. Only the worker below can mark a candidate.
 export class Probe {
@@ -70,41 +104,10 @@ export class Probe {
   }
   async receive(request: Request) {
     const received = Date.now();
-    if (
-      request.method !== "POST" ||
-      new URL(request.url).pathname !== "/github"
-    )
-      return reply(404);
-    const sig = request.headers.get("x-hub-signature-256");
-    if (!sig || !/^sha256=[0-9a-f]{64}$/.test(sig)) return reply(401);
-    if (Number(request.headers.get("content-length")) > BODY_LIMIT)
-      return reply(413);
-    const body = new Uint8Array(await request.arrayBuffer());
-    if (body.length > BODY_LIMIT) return reply(413);
-    if (
-      !timingSafeEqual(
-        createHmac("sha256", this.secret).update(body).digest(),
-        Buffer.from(sig.slice(7), "hex"),
-      )
-    )
-      return reply(401);
-    const delivery = request.headers.get("x-github-delivery");
-    if (
-      !delivery ||
-      !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(delivery)
-    )
-      return reply(400);
-    if (request.headers.get("x-github-event") !== "workflow_job")
-      return reply(204);
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(body),
-      );
-    } catch {
-      return reply(400);
-    }
-    if (!payload || typeof payload !== "object") return reply(400);
+    const signed = await signedDelivery(request, this.secret);
+    if (signed instanceof Response) return signed;
+    const { delivery, payload, event } = signed;
+    if (event !== "workflow_job") return reply(204);
     const j = payload.workflow_job as Record<string, unknown>;
     const repo = payload.repository as { id: number; full_name: string };
     if (

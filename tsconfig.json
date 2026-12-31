@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["adapter", "replay", "tests", "probe"]
+  "include": ["adapter", "replay", "tests", "probe", "live"]
 }

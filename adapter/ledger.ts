@@ -22,12 +22,13 @@ export type Batch = {
   events: Occurrence[];
 };
 export type Pending = Revision & {
+  reference: string;
   workflow: string;
   runId: string | null;
   signalId: string;
 };
 export type Destination = {
-  start(workflow: string, key: string): Promise<string>;
+  start(workflow: string, key: string, reference: string): Promise<string>;
   signal(request: Pending): Promise<void>;
   applied(workflow: string, key: string): Promise<number | null>;
 };
@@ -44,10 +45,11 @@ export class Ledger {
     this.sub = { ...sub };
     this.scope = hash([sub.source, sub.name, sub.argumentsKey, sub.workflow]);
     this.db = new Database(path, { create: true, strict: true });
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    this.db
+      .exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS checkpoints(scope TEXT PRIMARY KEY, cursor TEXT, gap INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS receipts(scope TEXT, event TEXT, content TEXT NOT NULL, PRIMARY KEY(scope,event));
-      CREATE TABLE IF NOT EXISTS work(scope TEXT, key TEXT, revision INTEGER NOT NULL, terminal INTEGER NOT NULL,
+      CREATE TABLE IF NOT EXISTS work(scope TEXT, key TEXT, reference TEXT NOT NULL, revision INTEGER NOT NULL, terminal INTEGER NOT NULL,
         runId TEXT, applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,key));`);
     this.db.run("INSERT OR IGNORE INTO checkpoints VALUES (?,NULL,0)", [
       this.scope,
@@ -77,13 +79,15 @@ export class Ledger {
       if (item.revision < last.revision) return;
       if (item.revision === last.revision && !!last.terminal === item.terminal)
         return;
+      // Late evidence can update the manifest but cannot restart a completed workflow.
+      if (last.terminal && item.terminal) return;
       if (last.terminal || item.revision === last.revision)
         throw Error("conflicting or post-terminal revision; reconcile");
     }
     this.db.run(
-      `INSERT INTO work(scope,key,revision,terminal) VALUES(?,?,?,?) ON CONFLICT(scope,key)
+      `INSERT INTO work(scope,key,reference,revision,terminal) VALUES(?,?,?,?,?) ON CONFLICT(scope,key)
       DO UPDATE SET revision=excluded.revision, terminal=excluded.terminal`,
-      [this.scope, key, item.revision, +item.terminal],
+      [this.scope, key, item.key, item.revision, +item.terminal],
     );
   }
   // Snapshot must include all outstanding attempts at a source-supplied fence.
@@ -165,9 +169,12 @@ export class Ledger {
     if (this.checkpoint().gap) throw Error("reconciliation required");
     const rows = this.db
       .query(
-        "SELECT key,revision,terminal,runId FROM work WHERE scope=? AND revision>applied ORDER BY key",
+        "SELECT key,reference,revision,terminal,runId FROM work WHERE scope=? AND revision>applied ORDER BY key",
       )
-      .all(this.scope) as (Revision & { runId: string | null })[];
+      .all(this.scope) as (Revision & {
+      reference: string;
+      runId: string | null;
+    })[];
     return rows.map((r) => ({
       ...r,
       terminal: !!r.terminal,
@@ -180,7 +187,7 @@ export class Ledger {
   async dispatch(dest: Destination) {
     for (const item of this.pending()) {
       if (!item.runId) {
-        const runId = await dest.start(item.workflow, item.key);
+        const runId = await dest.start(item.workflow, item.key, item.reference);
         if (!valid(runId)) throw Error("start did not confirm a run");
         this.db.run("UPDATE work SET runId=? WHERE scope=? AND key=?", [
           runId,

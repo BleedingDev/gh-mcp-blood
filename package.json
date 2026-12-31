@@ -7,10 +7,20 @@
     "test": "bun run build && bun test tests",
     "replay": "bun replay/main.ts",
     "typecheck": "tsc --noEmit",
-    "verify": "bun run typecheck && (cd core && blood test && blood check && blood lint) && bun run test"
+    "verify": "bun run typecheck && (cd core && blood test && blood check && blood lint) && bun run test",
+    "demo": "bun run build && bun live/demo.ts",
+    "start": "bun run build && bun live/main.ts",
+    "listen": "bun live/listen.ts",
+    "bridge": "bun live/listen.ts --t3",
+    "playground": "bun run build && bun live/playground.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
   }
 }
