@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 struct Subscription {
     sid: u64, id: mcp.events.SubscriptionId, cursor: Option<str>, last: u64, version: u64
@@ -59,13 +59,18 @@ fn respond(mut st: State, config: Config, queue: std.sync.Channel<Notice>, key: 
         let status = match parse_hook(config.target,req.header("X-GitHub-Event") ?? "",req.header("X-GitHub-Delivery") ?? "",body) {
             .Err(code) => code,
             .Ok(n) => {
-                if accept(mut st.db,config.target.id,n)? { let _ = queue.send(n.clone()) }
+                let queued = if config.target.workflow == 0 { accept(mut st.db,config.target.id,n)? } else {
+                    if n.job == 0 { return .Reply(http.Response.status(204)) }
+                    sample(mut st.db,n,body)?
+                }
+                if queued { let _ = queue.send(n.clone()) }
                 st.version += 1
                 202u16
             },
         }
         return .Reply(http.Response.status(status))
     }
+    if config.target.workflow != 0 { return .Reply(http.Response.status(404)) }
     if !std.crypto.ct_eq(req.header("Authorization") ?? "","Bearer ${config.token}") { return .Reply(http.Response.status(401)) }
     let result = st.server.handle_http(req)?
     let mcp.http.Outcome {response,event,stream_id,..} = move result
@@ -102,7 +107,7 @@ fn stream(mut st: State, key: u64, mut out: std.bytes.Bytes) -> http.PullStep ne
     out.push_bytes(frames.bytes.view_of())
     if frames.finished { .Done } else if frames.bytes.is_empty() { .Wait } else { .More }
 }
-layer Exchange(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: std.sync.Channel<Notice>): http.Exchange needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+layer Exchange(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: std.sync.Channel<Notice>): http.Exchange needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         mcp.http.register_routes(mut b,"/mcp",1,2,3)?
         b.add(.Post,"/github",4)?
@@ -110,12 +115,12 @@ layer Exchange(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, qu
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(ans) { return .Reply(ans.clone()) }
         std.sync.Shared.with_mutex<State,http.Outcome>(state) { mut st =>
-            try { respond(mut st,config,queue,meta.request_id,req)? } catch { _ => http.Outcome.Reply(http.Response.status(500)) }
+            try { respond(mut st,config,queue,meta.request_id,req)? } catch { _ => { std.sys.Stdio.eprintln("Request failed"); http.Outcome.Reply(http.Response.status(500)) } }
         }
     }
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         std.sync.Shared.with_mutex<State,http.PullStep>(state) { mut st =>
-            try { stream(mut st,meta.request_id,mut out)? } catch { _ => http.PullStep.Abort }
+            try { stream(mut st,meta.request_id,mut out)? } catch { _ => { std.sys.Stdio.eprintln("Event stream failed"); http.PullStep.Abort } }
         }
     }
     fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {

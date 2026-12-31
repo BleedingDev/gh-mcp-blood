@@ -1,0 +1,113 @@
+/// The event cursor and any undelivered revisions advance in the same transaction.
+namespace gh_mcp_blood
+
+@derive(Copy,std.Json)
+struct Update { revision: u64, terminal: bool }
+@derive(std.Json)
+struct Start { key: str, reference: str }
+
+fn attempt_key(item: Change) -> str fails { Issue } {
+    for id in [item.repository_id.clone(),item.run_id.clone()] {
+        let n = std.text.parse_u64(id) ?? fail Issue.Stream
+        if !valid_id(n) || "$n" != id { fail Issue.Stream }
+    }
+    if !valid_id(item.attempt) || !valid_id(item.revision) { fail Issue.Stream }
+    "${item.repository_id}:${item.run_id}:${item.attempt}"
+}
+fn checkpoint(mut db: bsqlite.Database, source: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error,Issue } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY, source TEXT, cursor TEXT); CREATE TABLE IF NOT EXISTS work(k TEXT PRIMARY KEY, revision INTEGER, terminal INTEGER, started INTEGER, sent INTEGER);")?
+    let rows = db.query("SELECT source,cursor FROM checkpoint WHERE id=1")?
+    if rows.is_empty() { return .None }
+    if cell(rows,0,0)? != source { fail Issue.Gap }
+    .Some(cell(rows,0,1)?)
+}
+fn ingest(mut db: bsqlite.Database, source: str, previous: Option<str>, batch: Snapshot) needs { std.sys.Fs } fails { bsqlite.Error,Issue } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let rows = db.query("SELECT cursor FROM checkpoint WHERE id=1")?
+    if previous != (if rows.is_empty() { .None } else { .Some(cell(rows,0,0)?) }) || batch.cursor.is_empty() { fail Issue.Gap }
+    for item in batch.attempts {
+        if item.failed_jobs == 0 { continue }
+        let key = attempt_key(item)?
+        let _ = write(mut db,"INSERT OR IGNORE INTO work VALUES(?,0,0,0,0)",[txt(key)])?
+        let _ = write(mut db,"UPDATE work SET revision=?,terminal=? WHERE k=? AND revision<?",[val(item.revision),bsqlite.OwnedVal.bool(item.terminal),txt(key),val(item.revision)])?
+    }
+    let _ = write(mut db,"INSERT OR REPLACE INTO checkpoint VALUES(1,?,?)",[txt(source),txt(batch.cursor)])?
+    let _ = db.exec("COMMIT")?
+}
+fn command(move args: Vec<str>) -> str needs { std.sys.Process,std.sys.Env } fails { Issue } {
+    let cmd = std.sys.command("t3")
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000
+    let vars: Vec<str> = []
+    for name in ["PATH","HOME","T3CODE_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) { vars.push("$name=$value") }
+    }
+    cmd.env = .Some(move vars)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => fail Issue.Command }
+    result.stdout.clone()
+}
+fn dispatch(mut db: bsqlite.Database,workflow: str) needs { std.sys.Fs,std.sys.Process,std.sys.Env } fails { Issue,bsqlite.Error } {
+    let rows = db.query("SELECT k,revision,terminal,started FROM work WHERE sent<revision ORDER BY k")?
+    for i in 0..rows.len() {
+        let key = cell(rows,i,0)?
+        let revision = number(rows,i,1)?
+        let update = Update {revision,terminal:number(rows,i,2)? != 0}
+        if number(rows,i,3)? == 0 {
+            let input = std.json.encode(Start {key:key.clone(),reference:key.clone()})
+            let response = command(["workflow","start",workflow.clone(),"--key",key.clone(),"--input",input,"--json"])?
+            let run = std.json.Cursor.new(response).field("run") ?? fail Issue.Command
+            if (run.str_or("runId","") ?? "").is_empty() { fail Issue.Command }
+            let _ = write(mut db,"UPDATE work SET started=1 WHERE k=?",[txt(key)])?
+        }
+        let _ = command(["workflow","signal",std.json.encode(update),"--workflow",workflow.clone(),"--channel",key.clone(),"--id","$key:$revision"])?
+        // Sent is a transport receipt, not a claim that the workflow applied the revision.
+        let _ = write(mut db,"UPDATE work SET sent=? WHERE k=?",[val(revision),txt(key)])?
+    }
+}
+fn listen(port: u16,bridge: bool)
+    needs { std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Poll,http.Tls,http.Client,http.HostLookup }
+    fails { Issue,bsqlite.Error,std.sys.IoError,http.InvalidHeader,http.ClientError,mcp.http.Client.Error,mcp.Error,mcp.events.Error,std.json.Bad } {
+        let token = env("GH_MCP_BLOOD_TOKEN")?
+        let workflow = if bridge { env("T3_WORKFLOW")? } else { "" }
+        if workflow.starts_with("-") { fail Issue.Settings }
+        let source = "$port:$EVENT:$workflow"
+        let db = if bridge { bsqlite.Database.open_rw(".local/bridge.sqlite")? } else { bsqlite.Database.open_memory_rw()? }
+        defer db.close()
+        let cursor: Option<str> = .None
+        if bridge {
+            cursor = checkpoint(mut db,source)?
+            if cursor is .None {
+                let c = connect(port,token)?
+                defer c.close()
+                let initial = std.json.decode<Snapshot>(read_tool(mut c,"github_ci_snapshot","{}")?)?
+                ingest(mut db,source,.None,initial)?
+                cursor = .Some(initial.cursor.clone())
+            }
+            dispatch(mut db,workflow)?
+        }
+        let s = subscribe(port,token,cursor)?
+        defer s.close()
+        let parser = http.SseParser.new()
+        loop {
+            match receive(mut s,mut parser)? {
+                .Active {truncated,..} => {
+                    if truncated { fail Issue.Gap }
+                    std.sys.Stdio.write_out("Subscribed to $EVENT (push)\n")?
+                },
+                .Event {occurrence,..} => {
+                    if occurrence.name != EVENT { fail Issue.Stream }
+                    let item = std.json.decode<Change>(occurrence.data.as_str())?
+                    if bridge {
+                        let next = occurrence.cursor.clone() ?? fail Issue.Gap
+                        ingest(mut db,source,cursor,Snapshot {cursor:next.clone(),attempts:[item.clone()]})?
+                        cursor = .Some(move next)
+                        dispatch(mut db,workflow)?
+                    }
+                    std.sys.Stdio.write_out("${std.json.encode(item)}\n")?
+                },
+                .Heartbeat => (),
+                _ => fail Issue.Stream,
+            }
+        }
+}

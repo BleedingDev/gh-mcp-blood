@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 test "pending jobs fence completion, redelivery is idempotent and replay is ordered" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
@@ -20,5 +20,66 @@ test "pending jobs fence completion, redelivery is idempotent and replay is orde
         assert page(mut db,epoch,.Some("other:1"),10)?.truncated
         assert !accept(mut db,1,Notice {delivery:"c",..job.clone()})?
         assert snapshot(mut db,epoch,1)?.attempts.is_empty()
+    }
+}
+
+test "bridge reopens at a durable cursor and keeps only the newest pending revision" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer db.close()
+        let item = Change {repository_id:"123",run_id:"1",attempt:1,head_sha:"a",revision:2,failed_jobs:2,terminal:false,conclusion:.None}
+        assert checkpoint(mut db,"origin")? is .None
+        ingest(mut db,"origin",.None,Snapshot {cursor:"1",attempts:[item.clone()]})?
+        let older = Change {revision:1,..item.clone()}
+        ingest(mut db,"origin",.Some("1"),Snapshot {cursor:"2",attempts:[older,item.clone()]})?
+        assert checkpoint(mut db,"origin")? == .Some("2")
+        let rows = db.query("SELECT k,revision,sent FROM work")?
+        assert rows.len() == 1 && cell(rows,0,0)? == "123:1:1" && number(rows,0,1)? == 2 && number(rows,0,2)? == 0
+        let bad: Option<()> = try ingest(mut db,"origin",.Some("2"),Snapshot {cursor:"3",attempts:[Change {run_id:"bad",..item.clone()}]})
+        assert bad is .None && checkpoint(mut db,"origin")? == .Some("2")
+    }
+}
+
+test "webhook trust boundary checks raw bytes and target before accepting a job" {
+    let body = r#"{"action":"completed","repository":{"id":1,"full_name":"demo/project"},"workflow_job":{"id":12,"run_id":123,"run_attempt":1,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_branch":"main","conclusion":"failure","steps":[]}}"#
+    let tag = std.enc.hex_32(std.crypto.hmac_sha256("secret",body))
+    assert signed("secret",body,"sha256=$tag")
+    assert !signed("secret","$body ","sha256=$tag") && !signed("secret",body,"")
+    let target = Target {repo:"demo/project",id:1,branch:"main"}
+    let uuid = "11111111-2222-3333-4444-555555555555"
+    assert parse_hook(target,"workflow_job",uuid,body) is .Ok(n) && n.job == 12 && n.run == 123
+    assert parse_hook(Target {id:2,..target.clone()},"workflow_job",uuid,body) is .Err(204)
+    assert parse_hook(Target {branch:"dev",..target.clone()},"workflow_job",uuid,body) is .Err(204)
+    assert parse_hook(target,"workflow_job","bad",body) is .Err(400)
+    assert blob("https://logs.blob.core.windows.net/path")
+    assert !blob("https://example.com@logs.blob.core.windows.net/path") && !blob("http://logs.blob.core.windows.net/path")
+}
+
+test "signed loopback hooks, MCP discovery, live SSE, grouped diagnostics and cursor replay" {
+    provide { std.sys.Host,std.tasks.PoolTasks,tls.Unaudited } { serve("demo",0)? }
+}
+
+test "a log redirect sends the GitHub bearer only to the API" {
+    provide { http.Client.Stub(.empty()) } {
+        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main"},github:.Some("read-token"),secret:"hook",token:"mcp"}
+        let headers = http.ClientHeaders.new()
+        headers.set("Location","https://logs.blob.core.windows.net/download")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get,.Exact {path:"/repos/demo/project/actions/jobs/12/logs"},302,move headers,[]))
+        http.ClientStubCtrl.on_get("/download",200,"##[error]src/item.ts:4:8: Missing property")
+        assert fetch(config,12)? is .Some(d) && d.findings.len() == 1
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[0].headers.get("Authorization") == .Some("Bearer read-token")
+        assert requests[1].headers.get("Authorization") is .None
+    }
+}
+
+test "timing probe excludes a different workflow before requesting a log" {
+    provide { http.Client.Stub(.empty()) } {
+        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main",workflow:23},github:.Some("read-token"),secret:"hook",token:"mcp"}
+        let n = Notice {delivery:"a",job:12,run:123,head:"a",attempt:1,conclusion:"failure"}
+        http.ClientStubCtrl.on_get("/repos/demo/project/actions/runs/123/attempts/1",200,r#"{"id":123,"run_attempt":1,"head_sha":"a","head_repository":{"id":1},"event":"workflow_dispatch","head_branch":"main","workflow_id":44}"#)
+        assert measure(config,n) == "excluded"
+        assert http.ClientStubCtrl.request_count() == 1
     }
 }

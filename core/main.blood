@@ -1,5 +1,5 @@
 /// Reads one raw GitHub Actions job log on stdin and writes a bounded JSON digest to stdout.
-namespace digest
+namespace gh_mcp_blood
 
 /// Input past this many bytes is left unread and reported as truncation.
 pub const MAX_INPUT: u64 = 26_214_400
@@ -24,16 +24,17 @@ fn digest_stdin() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(out)?
 }
 
-@derive(Show)
-enum Issue { Usage, Settings, Demo, Stream, Gap, Command, Corpus }
+@derive(Copy,Show)
+enum Issue { Usage, Settings, Demo, Stream, Gap, Command, Corpus, Timing }
 fn env(name: str) -> str needs { std.sys.Env } fails { Issue } {
     let value = std.sys.Env.var(name) ?? ""
     if value.is_empty() { fail Issue.Settings }
     value
 }
 fn settings(mode: str) -> Config needs { std.sys.Env,std.sys.Random } fails { Issue,std.os.Errno } {
-    let token = if mode == "demo" { mcp.http.mint_session_id()? } else { env("GH_MCP_BLOOD_TOKEN")? }
-    if mode != "serve" {
+    let probe = mode == "probe"
+    let token = if mode == "demo" || probe { mcp.http.mint_session_id()? } else { env("GH_MCP_BLOOD_TOKEN")? }
+    if mode != "serve" && !probe {
         return Config {target:Target {repo:"demo/project",id:1,branch:"main"},secret:mcp.http.mint_session_id()?,token,github:.None}
     }
     let repo = env("GH_REPOSITORY")?
@@ -49,19 +50,27 @@ fn settings(mode: str) -> Config needs { std.sys.Env,std.sys.Random } fails { Is
     let id = std.text.parse_u64(env("GH_REPOSITORY_ID")?) ?? fail Issue.Settings
     let secret = env("GITHUB_WEBHOOK_SECRET")?
     if !valid_id(id) || token == secret { fail Issue.Settings }
-    Config {target:Target {repo,id,branch:env("GH_BRANCH")?},secret,token,github:.Some(env("GH_ACTIONS_READ_TOKEN")?)}
+    let workflow = if probe { std.text.parse_u64(env("GH_WORKFLOW_ID")?) ?? fail Issue.Settings } else { 0 }
+    if probe && !valid_id(workflow) { fail Issue.Settings }
+    Config {target:Target {repo,id,branch:env("GH_BRANCH")?,workflow},secret,token,github:.Some(env("GH_ACTIONS_READ_TOKEN")?)}
 }
 fn worker(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: std.sync.Channel<Notice>, handle: http.ServerHandle)
     needs { std.sys.Fs,std.sys.Clock,http.Client,std.sys.Stdio } {
     loop {
         let .Ok(n) = try queue.recv() else { break }
-        let result = try { fetch(config,n.job)? } catch { _ => Option<Digest>.None }
+        let probe = config.target.workflow != 0
+        let outcome = if probe { measure(config,n) } else { "" }
+        let result: Option<Option<Digest>> = if probe { .None } else { try fetch(config,n.job) }
         let saved = try { std.sync.Shared.with_mutex<State,()>(state) { mut st =>
-            finish(mut st.db,config.target.id,n,move result)?
+            if probe {
+                let _ = write(mut st.db,"UPDATE samples SET finished=?,outcome=? WHERE job=?",[.Int(std.sys.Clock.wall().ns/1000000),txt(outcome),val(n.job)])?
+            } else {
+                finish(mut st.db,config.target.id,n,result ?? .None)?
+            }
             st.version += 1
-        }; true } catch { _ => false }
+        }; true } catch { bsqlite.Error.Usage => false, _ => { std.sys.Stdio.eprintln("Storage failure"); false } }
         if !saved {
-            std.sys.Stdio.eprintln("Could not commit job ${n.job}. Restart to recover pending work.\n")
+            std.sys.Stdio.eprintln("Could not commit job ${n.job}. Restart to recover pending work.")
             handle.shutdown()
             break
         }
@@ -69,19 +78,21 @@ fn worker(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: 
     }
 }
 fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.TlsRoots,std.sys.Dns,std.tasks.Tasks,tls.Tls }
-    fails { Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,http.RouteConflict,mcp.Error,mcp.events.Error,mcp.http.Error } {
+    fails { Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,mcp.Error,mcp.events.Error,mcp.http.Error } {
     let config = settings(mode)?
     let srv = server()?
     let hcfg = http.Config {max_body:2097152,..srv.http_config()}
     let queue = std.sync.Channel.unbounded<Notice>()
     defer queue.release()
-    let db = if mode == "serve" { bsqlite.Database.open_rw(".local/live.sqlite")? } else { bsqlite.Database.open_memory_rw()? }
+    let db = if mode == "probe" { bsqlite.Database.open_rw(".local/timing.sqlite")? } else if mode == "serve" { bsqlite.Database.open_rw(".local/monitor.sqlite")? } else { bsqlite.Database.open_memory_rw()? }
     let state = std.sync.Shared.new_mutex<State>(State {db:move db,epoch:"",server:move srv,streams:std.BTreeMap.new(),version:1})
     defer std.sync.Shared.release_mutex_with<State>(move state) { move st => st.db.close() }
     let nonce = mcp.http.mint_session_id()?
     std.sync.Shared.with_mutex<State,()>(state) { mut st =>
+        if config.github is .Some { let _ = st.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")? }
         st.epoch = initialize(mut st.db,config.target,nonce)?
-        let rows = st.db.query("SELECT notice FROM inbox ORDER BY job")?
+        let sql = if mode == "probe" { "SELECT notice FROM samples WHERE outcome IS NULL ORDER BY job" } else { "SELECT notice FROM inbox ORDER BY job" }
+        let rows = st.db.query(sql)?
         for i in 0..rows.len() { let _ = queue.send(std.json.decode<Notice>(cell(rows,i,0)?) ?? fail bsqlite.Error.Usage) }
     }
     let (bound,handle) = http.BoundServer.bind(http.ServerConfig {port,config:hcfg,tick_ms:.Some(1000),drain_ms:200})?
@@ -89,9 +100,9 @@ fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,s
     let actual = bound.port()
     scope {
         let client = fork {
-            if mode != "serve" {
+            if mode == "demo" || mode == "playground" {
                 defer handle.shutdown()
-                try { simulate(mode,config,actual)?; true } catch { _ => { std.sys.Stdio.eprintln("Client failed\n"); false } }
+                try { simulate(mode,config,actual)?; true } catch { _ => { std.sys.Stdio.eprintln("Client failed"); false } }
             } else { true }
         }
         let failed = false
@@ -100,7 +111,8 @@ fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,s
             let w2 = fork { worker(state,config,queue,handle) }
             let w3 = fork { worker(state,config,queue,handle) }
             let w4 = fork { worker(state,config,queue,handle) }
-            let _ = try std.sys.Stdio.write_out("$mode: http://127.0.0.1:$actual/mcp\n")
+            let path = if mode == "probe" { "github" } else { "mcp" }
+            std.sys.Stdio.eprintln("$mode: http://127.0.0.1:$actual/$path")
             let running: Option<()> = try {
                 provide { Exchange(state,config,queue),http.WorkerLane.None,http.PipeLane.None,http.SseHub.None,http.Ticker.None } { bound.run()? }
             }
@@ -117,16 +129,19 @@ fn port_number() -> u16 needs { std.sys.Env } fails { Issue } {
     if n == 0 || n > 65535 { fail Issue.Settings }
     n.to_u16()
 }
-pub fn main() fails { std.json.Bad, Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,http.RouteConflict,mcp.Error,mcp.events.Error,mcp.http.Error } {
+pub fn main() fails { http.InvalidHeader,http.ClientError,mcp.http.Client.Error,std.json.Bad, Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,mcp.Error,mcp.events.Error,mcp.http.Error } {
     provide { std.sys.Host,std.tasks.PoolTasks,tls.Unaudited } {
         let args = std.os.args()
         let mode = if args.is_empty() { "help" } else { args[0].clone() }
         match mode {
             "digest" => digest_stdin()?,
+            "listen" | "bridge" => { provide { http.LiteralLookup,http.TlsNone,http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true}) } { listen(port_number()?,mode == "bridge")? } },
             "replay" => { if args.len() != 2 { fail Issue.Usage }; replay(args[1])? },
+            "probe" => { if args.len() != 2 || args[1] != "--receive-only" { fail Issue.Usage }; serve(mode,port_number()?)? },
+            "score" => { if args.len() != 2 { fail Issue.Usage }; score(args[1])? },
             "demo" => serve(mode,0)?,
             "serve" | "playground" => serve(mode,port_number()?)?,
-            _ => { std.sys.Stdio.write_out("gh-mcp-blood: demo | playground | serve | digest\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
+            _ => { std.sys.Stdio.write_out("gh-mcp-blood: demo | playground | serve | listen | bridge | digest | replay DIR | probe --receive-only | score FILE\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
         }
     }
 }

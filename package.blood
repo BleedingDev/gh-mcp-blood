@@ -1,7 +1,7 @@
 Package {
-    name: "digest"
+    name: "gh_mcp_blood"
     version: "0.2.0"
-    entry: "digest.main"
+    entry: "gh_mcp_blood.main"
     toolchain: "0.0.28"
     src: "core"
     deps: [

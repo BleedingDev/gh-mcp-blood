@@ -1,10 +1,10 @@
 /// Each accepted job is durable before GitHub receives 202. Only completed digests enter the event journal.
-namespace digest
+namespace gh_mcp_blood
 
 const EVENT: str = "github.ci.attempt_changed"
 
 @derive(std.Json)
-struct Target { repo: str, id: u64, branch: str }
+struct Target { repo: str, id: u64, branch: str, workflow: u64 = 0 }
 
 @derive(std.Json)
 struct Notice {
@@ -49,6 +49,9 @@ fn write(mut db: bsqlite.Database, sql: str, args: Vec<bsqlite.OwnedVal>) -> i64
     db.exec_params(sql, args.view_of())?
 }
 fn initialize(mut db: bsqlite.Database, target: Target, nonce: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target.workflow != 0 {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS samples(job INTEGER PRIMARY KEY, delivery TEXT UNIQUE, notice TEXT, completed INTEGER, received INTEGER, finished INTEGER, outcome TEXT)")?
+    }
     let _ = db.exec("CREATE TABLE IF NOT EXISTS job_index(job INTEGER PRIMARY KEY,run INTEGER,n INTEGER); CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY,target TEXT,epoch TEXT); CREATE TABLE IF NOT EXISTS seen(delivery TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS attempts(run INTEGER,n INTEGER,record TEXT,closed INTEGER,PRIMARY KEY(run,n)); CREATE TABLE IF NOT EXISTS inbox(job INTEGER PRIMARY KEY,run INTEGER,n INTEGER,notice TEXT); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,stamp TEXT,data TEXT);")?
     let config = std.json.encode(target)
     let _ = write(mut db, "INSERT OR IGNORE INTO config VALUES(1,?,?)", [txt(config),txt(nonce)])?

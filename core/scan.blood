@@ -1,5 +1,5 @@
 /// Finds failure diagnostics in a log, line by line.
-namespace digest
+namespace gh_mcp_blood
 
 /// How many lines after a test header or an error its details may still arrive.
 const REACH: u64 = 20

@@ -1,5 +1,5 @@
 /// Deduplicates findings and fits a cross-section of them into the output budget.
-namespace digest
+namespace gh_mcp_blood
 
 /// The whole output, JSON syntax and final newline included.
 pub const MAX_OUTPUT: u64 = 4096

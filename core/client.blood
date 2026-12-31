@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 fn connect(port: u16,token: str) -> mcp.http.Client needs { http.Client,std.sys.Clock } fails { mcp.http.Client.Error,mcp.events.Error } {
     let cfg = mcp.client.Client.Config {mode:.Modern,capabilities:.Some(mcp.events.client_capability()?),..mcp.client.Client.Config.new("gh-mcp-blood","0.2.0")}
@@ -56,11 +56,13 @@ fn simulate(mode: str,config: Config,port: u16)
                 let input = std.bytes.Bytes.new()
                 if std.sys.Stdio.read_in(mut input)? == 0 { break }
                 let text = input.into_str_lossy()
-                for line in text.split("\n") {
+                let lines = text.split("\n")
+                for i in 0..lines.len() {
+                    let line = lines[i]
+                    if i+1 == lines.len() && line.is_empty() && text.ends_with("\n") { break }
                     if line.trim() == "quit" { return }
                     if line.trim() == "done" { delivery(config,port,0,attempt)?; attempt += 1 }
                     else { job += 1; delivery(config,port,job,attempt)? }
-                    if text == "\n" { break }
                 }
             }
             return

@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 @derive(std.Json)
 struct Repository { full_name: str, id: u64 }

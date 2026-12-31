@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 @derive(std.Json)
 struct Snapshot { cursor: str, attempts: Vec<Change> }

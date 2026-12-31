@@ -1,4 +1,4 @@
-namespace digest
+namespace gh_mcp_blood
 
 priv fn run(log: str) -> str {
     render(scan(log, false), false)

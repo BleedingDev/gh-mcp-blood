@@ -1,5 +1,5 @@
 /// Turns raw log bytes into plain single-spaced text and recognises locations and secrets in it.
-namespace digest
+namespace gh_mcp_blood
 
 /// Only this much of a physical line is examined; minified bundles make longer ones.
 const MAX_LINE: u64 = 8192

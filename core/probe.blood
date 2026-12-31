@@ -1,0 +1,65 @@
+/// Optional timing study. No findings or raw log bytes are stored in the probe database.
+namespace gh_mcp_blood
+
+@derive(Copy,std.Json)
+struct HeadRepository { id: u64 }
+@derive(std.Json)
+struct RunMetadata {
+    id: u64, run_attempt: u64, head_sha: str, workflow_id: u64, event: str,
+    head_branch: str, head_repository: HeadRepository
+}
+fn eligible(config: Config,n: Notice) -> bool needs { http.Client } fails { Issue,http.ClientError,http.InvalidHeader } {
+    let token = config.github ?? fail Issue.Settings
+    let url = "https://api.github.com/repos/${config.target.repo}/actions/runs/${n.run}/attempts/${n.attempt}"
+    let req = http.ClientRequest.get(url).with_bearer(token)?.with_header("User-Agent","gh-mcp-blood")?
+        .with_timeout(http.ClientTimeout {total_ms:4000}).with_max_response_bytes(1048576)
+    let run = http.Client.execute(req)?.filter_status_ok()?.json<RunMetadata>()?
+    if run.id != n.run || run.run_attempt != n.attempt || run.head_sha != n.head { fail Issue.Stream }
+    run.head_repository.id == config.target.id && run.event == "workflow_dispatch" && run.head_branch == config.target.branch && run.workflow_id == config.target.workflow
+}
+fn sample(mut db: bsqlite.Database,n: Notice,body: str) -> bool needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let item = std.json.Cursor.new(body).field("workflow_job") ?? fail bsqlite.Error.Usage
+    let stamp = item.str_or("completed_at","") ?? fail bsqlite.Error.Usage
+    let completed = std.time.parse_rfc3339(stamp) ?? fail bsqlite.Error.Usage
+    let received = std.sys.Clock.wall().ns/1000000
+    write(mut db,"INSERT OR IGNORE INTO samples(job,delivery,notice,completed,received) VALUES(?,?,?,?,?)",
+        [val(n.job),txt(n.delivery),txt(std.json.encode(n)),.Int(completed.ns/1000000),.Int(received)])? > 0
+}
+fn measure(config: Config,n: Notice) -> str needs { http.Client } {
+    let allowed: Option<bool> = try eligible(config,n)
+    let .Some(same) = allowed else { return "unresolved" }
+    if !same { return "excluded" }
+    let result: Option<Option<Digest>> = try fetch(config,n.job)
+    let .Some(.Some(d)) = result else { return "unavailable" }
+    if d.findings.is_empty() { "unknown" } else { "candidate" }
+}
+@derive(std.Json)
+struct Expected { job: u64, run: u64, attempt: u64, head: str, completed: u64 }
+fn score(file: str) needs { std.sys.Fs,std.sys.Stdio } fails { Issue,std.json.Bad,std.sys.IoError,bsqlite.Error } {
+    let db = bsqlite.Database.open(".local/timing.sqlite")?
+    defer db.close()
+    let data = std.sys.Fs.read_regular_bounded(file,MAX_INPUT)?
+    let expected = std.json.decode<Vec<Expected>>(data.into_str_lossy())?
+    if expected.is_empty() { fail Issue.Corpus }
+    let seen: Set<u64> = Set.new()
+    let delays: Vec<u64> = []
+    let missing = 0u64
+    for e in expected {
+        if !valid_id(e.job) || !valid_id(e.run) || !valid_id(e.attempt) || !valid_id(e.completed) || e.head.len() != 40 || seen.contains(e.job) { fail Issue.Corpus }
+        seen.insert(e.job)
+        let rows = query(mut db,"SELECT notice,completed,received,finished,outcome FROM samples WHERE job=?",[val(e.job)])?
+        if rows.is_empty() { missing += 1; continue }
+        let n = std.json.decode<Notice>(cell(rows,0,0)?)?
+        let received = number(rows,0,2)?
+        if n.head != e.head || n.run != e.run || n.attempt != e.attempt || number(rows,0,1)? != e.completed || received < e.completed { fail Issue.Corpus }
+        if (cell(rows,0,4) ?? "") != "candidate" { continue }
+        let finished = number(rows,0,3)?
+        if finished < received { fail Issue.Corpus }
+        delays.push(finished-e.completed)
+    }
+    delays.sort_by_key({ x => x })
+    let rank = (expected.len()*95+99)/100
+    let p95 = if rank > delays.len() { "unavailable" } else { "${delays[rank-1]} ms" }
+    std.sys.Stdio.write_out("expected=${expected.len()} missing=$missing candidates=${delays.len()} p95=$p95\n")?
+    if missing > 0 || rank > delays.len() || delays[rank-1] >= 12000 { fail Issue.Timing }
+}
