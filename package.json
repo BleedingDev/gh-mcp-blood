@@ -1,0 +1,10 @@
+{
+  "name": "gh-mcp-blood",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p .local && cd core && blood build -o ../.local/digest",
+    "test": "bun test tests",
+    "replay": "bun replay/main.ts"
+  }
+}
