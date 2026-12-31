@@ -9,7 +9,8 @@ struct Completed {
 @derive(std.Json)
 struct Hook { action: str, repository: Repository, workflow_job: Option<Completed>, workflow_run: Option<Completed> }
 
-struct Config { target: Target, secret: str, token: str, github: Option<str> }
+enum LogSource { Fixture, GitHubCli, Token(str) }
+struct Config { target: Target, secret: str, token: str, source: LogSource }
 
 fn signed(secret: str, body: [u8], signature: str) -> bool {
     if signature.len() != 71 || !signature.starts_with("sha256=") { return false }
@@ -54,7 +55,11 @@ fn blob(url: str) -> bool {
     true
 }
 fn fetch(config: Config, job: u64) -> Option<Digest> needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    let .Some(token) = config.github else { return extract(b"##[error]src/item.ts:4:8: Missing property\n") }
+    let token = match config.source {
+        .Fixture => return extract(b"##[error]src/item.ts:4:8: Missing property\n"),
+        .GitHubCli => return .None,
+        .Token(value) => value.clone(),
+    }
     let url = "https://api.github.com/repos/${config.target.repo}/actions/jobs/$job/logs"
     let req = http.ClientRequest.get(url).with_bearer(token)?.with_header("User-Agent","gh-mcp-blood")?
         .with_timeout(http.ClientTimeout {total_ms:4000}).with_max_response_bytes(MAX_INPUT)
@@ -66,4 +71,17 @@ fn fetch(config: Config, job: u64) -> Option<Digest> needs { http.Client } fails
     let download = http.ClientRequest.get(location).with_timeout(http.ClientTimeout {total_ms:4000}).with_max_response_bytes(MAX_INPUT)
     let logs = http.Client.execute(download)?
     if logs.status == 200 { extract(logs.bytes()) } else { .None }
+}
+
+/// Use the GitHub CLI's existing login without exporting its credential into the monitor.
+fn cli_log(repo: str, job: u64) -> Option<Digest> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("gh")
+    cmd.args = ["api", "--allow-escape-sequences", "--hostname", "github.com", "/repos/$repo/actions/jobs/$job/logs"]
+    cmd.timeout_ns = 8000000000
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("PATH") ?? ""
+    cmd.env = .Some(["HOME=$home", "PATH=$path", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1"])
+    let .Ok(result) = try std.sys.run_bytes(cmd, MAX_INPUT) else { return .None }
+    if result.truncated || result.timed_out || !(result.status is .Code {code:0}) { return .None }
+    extract(result.stdout.view_of())
 }

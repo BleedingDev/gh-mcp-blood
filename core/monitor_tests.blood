@@ -61,7 +61,7 @@ test "signed loopback hooks, MCP discovery, live SSE, grouped diagnostics and cu
 
 test "a log redirect sends the GitHub bearer only to the API" {
     provide { http.Client.Stub(.empty()) } {
-        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main"},github:.Some("read-token"),secret:"hook",token:"mcp"}
+        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main"},source:.Token("read-token"),secret:"hook",token:"mcp"}
         let headers = http.ClientHeaders.new()
         headers.set("Location","https://logs.blob.core.windows.net/download")?
         http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get,.Exact {path:"/repos/demo/project/actions/jobs/12/logs"},302,move headers,[]))
@@ -76,10 +76,27 @@ test "a log redirect sends the GitHub bearer only to the API" {
 
 test "timing probe excludes a different workflow before requesting a log" {
     provide { http.Client.Stub(.empty()) } {
-        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main",workflow:23},github:.Some("read-token"),secret:"hook",token:"mcp"}
+        let config = Config {target:Target {repo:"demo/project",id:1,branch:"main",workflow:23},source:.Token("read-token"),secret:"hook",token:"mcp"}
         let n = Notice {delivery:"a",job:12,run:123,head:"a",attempt:1,conclusion:"failure"}
         http.ClientStubCtrl.on_get("/repos/demo/project/actions/runs/123/attempts/1",200,r#"{"id":123,"run_attempt":1,"head_sha":"a","head_repository":{"id":1},"event":"workflow_dispatch","head_branch":"main","workflow_id":44}"#)
         assert measure(config,n) == "excluded"
         assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a read-only T3 tool sees the latest committed WAL revision without credentials" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = bsqlite.Database.open_rw("/monitor.sqlite")?
+        defer db.close()
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let target = Target {repo:"demo/project",id:1,branch:"main"}
+        let _ = initialize(mut db,target,"epoch")?
+        let job = Notice {delivery:"a",job:12,run:123,head:"a",attempt:1,conclusion:"failure"}
+        assert accept(mut db,1,job)?
+        finish(mut db,1,job,extract(b"##[error]Monitor delivery test"))?
+        let db2 = bsqlite.Database.open("/monitor.sqlite")?
+        defer db2.close()
+        let result = tool(mut db2,"epoch",target,"github_get_job_error",r#"{"repo":"demo/project","jobId":12}"#)?
+        assert !result.is_error()
     }
 }

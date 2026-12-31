@@ -1,57 +1,22 @@
 # gh-mcp-blood
 
-Get notified when a GitHub Actions job fails, before the rest of the workflow finishes. Inspect one job or group matching diagnostics across shards. The server, MCP client, T3 bridge, log extractor, demo and tests are written in Blood and build into one native program.
+Receive GitHub Actions failures as jobs finish. Inspect individual jobs or group matching diagnostics across shards. The monitor, MCP server, listener and T3 bridge compile into one native Blood executable.
 
-## Run the demo
+## Install
 
-Use [Blood](https://github.com/anomalyco/blood) 0.0.28. From this checkout:
-
-```sh
-blood run -- demo
-```
-
-The demo starts a real HTTP server on a temporary loopback port, subscribes over MCP, and sends signed sample webhooks. It uses sample log bytes instead of contacting GitHub. It exits after verifying the push stream, the grouped result and cursor replay. Expect this last line:
-
-```text
-PASS: Missing property · jobs 12, 34 · one fingerprint · three replayed events
-```
-
-Build once to use the commands below:
+Download the [latest release](https://github.com/BleedingDev/gh-mcp-blood/releases/latest) for `macos-arm64`, `linux-arm64` or `linux-x86_64`, along with `SHA256SUMS`. For example, on Apple Silicon:
 
 ```sh
-umask 077
-mkdir -p .local
-blood build -o .local/gh-mcp-blood
-.local/gh-mcp-blood demo
+archive=gh-mcp-blood-macos-arm64.tar.gz
+grep "  $archive$" SHA256SUMS | shasum -a 256 -c - && tar -xzf "$archive"
+./gh-mcp-blood --help
 ```
 
-## Try it interactively
-
-In one terminal, set `GH_MCP_BLOOD_TOKEN` to a random secret and run:
-
-```sh
-.local/gh-mcp-blood playground
-```
-
-In another terminal, **use the same token** and run:
-
-```sh
-.local/gh-mcp-blood listen
-```
-
-After the listener subscribes, press Enter twice in the playground. Type `done` to finish the attempt, then press Enter for the first job of a rerun. Type `quit` to discard the in-memory data. The listener prints one JSON record per change. It never queries GitHub.
-
-An MCP client can also connect to `http://127.0.0.1:8787/mcp` with `Authorization: Bearer <GH_MCP_BLOOD_TOKEN>`. Subscribe to `github.ci.attempt_changed` with empty arguments. Try these read-only tools after the first failure:
-
-| Tool | Playground arguments |
-| --- | --- |
-| `github_get_run_failures` | `{"repo":"demo/project","runId":123,"runAttempt":1}` |
-| `github_get_job_error` | `{"repo":"demo/project","jobId":1}` |
-| `github_ci_snapshot` | `{}` |
+To build from source, install [Blood](https://github.com/anomalyco/blood) at the version in `.blood-version`, then run `blood pkg fetch` and `blood build --release -o gh-mcp-blood`.
 
 ## Connect GitHub
 
-Stop the playground first. Set these variables in the server process, not in the repository:
+Set these variables in the server process, not in the repository:
 
 | Variable | Value |
 | --- | --- |
@@ -63,16 +28,19 @@ Stop the playground first. Set these variables in the server process, not in the
 | `GH_MCP_BLOOD_TOKEN` | Separate random token shared with local MCP clients |
 | `PORT` | Optional, defaults to `8787` |
 
+For a workstation with an existing `gh auth login`, set `GH_ACTIONS_SOURCE=gh` **instead of** supplying `GH_ACTIONS_READ_TOKEN`. This mode uses the permissions of your GitHub CLI account. It requires `gh api --allow-escape-sequences` and fetches one failed job log at a time. The default token mode runs four workers and is preferable for sharded builds.
+
 ```sh
 umask 077
-.local/gh-mcp-blood serve
+mkdir -p .local
+./gh-mcp-blood serve
 ```
 
 1. Forward **only** `POST /github` through an HTTPS reverse proxy to `http://127.0.0.1:8787/github`. Preserve the raw body and GitHub headers. Keep `/mcp` private. Blood's TLS and crypto libraries are pre-alpha and unaudited.
 2. Add a JSON webhook for **Workflow jobs** and **Workflow runs** using the shared webhook secret. Verify that the signed ping returns HTTP 200.
 3. Run `listen` in a separate terminal with the MCP token and port. Trigger a workflow on the configured branch. Use the actual repository, run ID and attempt for tool calls.
 
-The server checks the signature before parsing and limits bodies to 2 MiB. It persists failed jobs before acknowledging delivery. Four workers fetch logs outside the request handler. A failed fetch, expired token or oversized log yields `unavailable`. A log without recognized findings yields `unknown`. Neither means the job passed. The server does not renew tokens.
+The server checks the signature before parsing and limits bodies to 2 MiB. It persists failed jobs before acknowledging delivery. Log retrieval runs outside the request handler. A failed fetch, expired token or oversized log yields `unavailable`. A log without recognized findings yields `unknown`. Neither means the job passed. The server does not renew tokens.
 
 Events contain IDs, counts, revision, head SHA and completion state, not log excerpts. A terminal event reports the run conclusion. Read the latest manifest when a later revision arrives. Treat all diagnostics as sensitive, untrusted text.
 
@@ -80,9 +48,20 @@ The server uses `.local/monitor.sqlite` for one repository and branch. It retain
 
 ## Use T3 Code
 
-The [t3-ci skill](skills/t3-ci/SKILL.md) tells agents to use T3's PR watch instead of timers. Add the local MCP endpoint and bearer header to T3 for forensic tools. Registering tools alone does not wake a thread.
+Register the executable as a local stdio MCP server. Use absolute paths and point it at the **running monitor’s** database:
 
-For workflow delivery, set `T3_WORKFLOW` to an **existing** workflow in your T3 installation and run `.local/gh-mcp-blood bridge`. Only this command requires the `t3` CLI. No workflow is installed or loaded into the T3 server by this project.
+```json
+{
+  "command": "/absolute/path/gh-mcp-blood",
+  "args": ["stdio", "/absolute/path/.local/monitor.sqlite"]
+}
+```
+
+This gives T3 read-only access to the latest committed diagnostics without passing it GitHub credentials or the MCP bearer token. Call `github_get_run_failures` with `repo`, `runId` and `runAttempt`, `github_get_job_error` with `repo` and `jobId`, or `github_ci_snapshot` with `{}` for active failed attempts. Registration alone does not wake a thread. The [t3-ci skill](skills/t3-ci/SKILL.md) uses T3’s PR watch instead of timers.
+
+For push delivery, run `./gh-mcp-blood listen` with the same MCP token and port as the server. Other MCP Events clients can subscribe to `github.ci.attempt_changed` with `{}` at `http://127.0.0.1:8787/mcp` using `Authorization: Bearer <GH_MCP_BLOOD_TOKEN>`.
+
+For workflow delivery, set `T3_WORKFLOW` to an **existing** workflow in your T3 installation and run `./gh-mcp-blood bridge`. Only this command requires the `t3` CLI. No workflow is installed or loaded into the T3 server by this project.
 
 - The bridge starts once per failed attempt with `--key <repositoryId>:<runId>:<attempt>`. Both `key` and `reference` in the input contain this key.
 - It signals that channel with `{"revision":1,"terminal":false}` and a stable signal ID per revision. Signal acceptance does not prove the workflow applied the change.
@@ -90,13 +69,19 @@ For workflow delivery, set `T3_WORKFLOW` to an **existing** workflow in your T3 
 
 The ScriptedAlchemy T3 build `0.1.19-nightly.20261230.662` reported `Duration_namespaceObject is not defined` while loading workflows. Check your installation before using `bridge`. No other command needs the workflow loader.
 
+## Test on GitHub and publish
+
+Run **Blood** under Actions on `main` for a normal build. To verify the failure path, start `listen`, then manually run **Webhook delivery test** on `main` with `confirm` set to `fail`. That separate workflow deliberately turns red. Look for `failedJobs: 1` and call `github_get_run_failures` for that run and attempt. The diagnostic should contain `Monitor delivery test`. A completion event may arrive before the job event.
+
+Pull requests, pushes to `main` and version tags run the checks, tests and native release build on all three platforms. Pushing a `vX.Y.Z` tag publishes those tested archives and `SHA256SUMS` to GitHub Releases after every platform passes. Regular builds do not publish.
+
 ## Verify and measure
 
 ```sh
 blood check
 blood lint
 blood test
-printf '##[error]src/item.ts:4:8: Missing property\n' | .local/gh-mcp-blood digest
+printf '##[error]src/item.ts:4:8: Missing property\n' | ./gh-mcp-blood digest
 ```
 
 `digest` reads up to 25 MiB, examines up to 8 KiB per line, and writes at most 4,096 bytes including the newline. It scans the bounded log, not just its tail. It does not isolate a failing step or fetch annotations. Filtering does not guarantee secret removal.

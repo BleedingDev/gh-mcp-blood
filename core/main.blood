@@ -35,7 +35,7 @@ fn settings(mode: str) -> Config needs { std.sys.Env,std.sys.Random } fails { Is
     let probe = mode == "probe"
     let token = if mode == "demo" || probe { mcp.http.mint_session_id()? } else { env("GH_MCP_BLOOD_TOKEN")? }
     if mode != "serve" && !probe {
-        return Config {target:Target {repo:"demo/project",id:1,branch:"main"},secret:mcp.http.mint_session_id()?,token,github:.None}
+        return Config {target:Target {repo:"demo/project",id:1,branch:"main"},secret:mcp.http.mint_session_id()?,token,source:.Fixture}
     }
     let repo = env("GH_REPOSITORY")?
     let parts = repo.split("/")
@@ -52,7 +52,12 @@ fn settings(mode: str) -> Config needs { std.sys.Env,std.sys.Random } fails { Is
     if !valid_id(id) || token == secret { fail Issue.Settings }
     let workflow = if probe { std.text.parse_u64(env("GH_WORKFLOW_ID")?) ?? fail Issue.Settings } else { 0 }
     if probe && !valid_id(workflow) { fail Issue.Settings }
-    Config {target:Target {repo,id,branch:env("GH_BRANCH")?,workflow},secret,token,github:.Some(env("GH_ACTIONS_READ_TOKEN")?)}
+    let source: LogSource = match (std.sys.Env.var("GH_ACTIONS_SOURCE") ?? "token") {
+        "token" => .Token(env("GH_ACTIONS_READ_TOKEN")?),
+        "gh" if !probe => .GitHubCli,
+        _ => fail Issue.Settings,
+    }
+    Config {target:Target {repo,id,branch:env("GH_BRANCH")?,workflow},secret,token,source}
 }
 fn worker(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: std.sync.Channel<Notice>, handle: http.ServerHandle)
     needs { std.sys.Fs,std.sys.Clock,http.Client,std.sys.Stdio } {
@@ -77,7 +82,7 @@ fn worker(state: std.sync.Shared<std.sync.Mutex<State>>, config: Config, queue: 
         handle.wake()
     }
 }
-fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.TlsRoots,std.sys.Dns,std.tasks.Tasks,tls.Tls }
+fn serve(mode: str, port: u16) needs { std.sys.Process,std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.TlsRoots,std.sys.Dns,std.tasks.Tasks,tls.Tls }
     fails { Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,mcp.Error,mcp.events.Error,mcp.http.Error } {
     let config = settings(mode)?
     let srv = server()?
@@ -89,7 +94,7 @@ fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,s
     defer std.sync.Shared.release_mutex_with<State>(move state) { move st => st.db.close() }
     let nonce = mcp.http.mint_session_id()?
     std.sync.Shared.with_mutex<State,()>(state) { mut st =>
-        if config.github is .Some { let _ = st.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")? }
+        if !(config.source is .Fixture) { let _ = st.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")? }
         st.epoch = initialize(mut st.db,config.target,nonce)?
         let sql = if mode == "probe" { "SELECT notice FROM samples WHERE outcome IS NULL ORDER BY job" } else { "SELECT notice FROM inbox ORDER BY job" }
         let rows = st.db.query(sql)?
@@ -98,6 +103,9 @@ fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,s
     let (bound,handle) = http.BoundServer.bind(http.ServerConfig {port,config:hcfg,tick_ms:.Some(1000),drain_ms:200})?
     defer handle.release()
     let actual = bound.port()
+    let listener = std.sync.Channel.new<http.BoundServer>(1)
+    defer listener.close_drain({ move unused => unused.close() })
+    match listener.send(move bound) { .Ok(_) => (), .Err(.Full {item}) | .Err(.Closed {item}) => { item.close(); fail Issue.Stream } }
     scope {
         let client = fork {
             if mode == "demo" || mode == "playground" {
@@ -107,17 +115,40 @@ fn serve(mode: str, port: u16) needs { std.sys.Env,std.sys.Stdio,std.sys.Clock,s
         }
         let failed = false
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } { scope {
-            let w1 = fork { worker(state,config,queue,handle) }
-            let w2 = fork { worker(state,config,queue,handle) }
-            let w3 = fork { worker(state,config,queue,handle) }
-            let w4 = fork { worker(state,config,queue,handle) }
-            let path = if mode == "probe" { "github" } else { "mcp" }
-            std.sys.Stdio.eprintln("$mode: http://127.0.0.1:$actual/$path")
-            let running: Option<()> = try {
-                provide { Exchange(state,config,queue),http.WorkerLane.None,http.PipeLane.None,http.SseHub.None,http.Ticker.None } { bound.run()? }
+            let httpd = fork {
+                defer queue.close()
+                let path = if mode == "probe" { "github" } else { "mcp" }
+                std.sys.Stdio.eprintln("$mode: http://127.0.0.1:$actual/$path")
+                let result: Option<()> = try {
+                    let bound = listener.recv()?
+                    provide { Exchange(state,config,queue),http.WorkerLane.None,http.PipeLane.None,http.SseHub.None,http.Ticker.None } { bound.run()? }
+                }
+                result
             }
-            queue.close()
-            w1.join_ok(); w2.join_ok(); w3.join_ok(); w4.join_ok()
+            if config.source is .GitHubCli {
+                // The system process service must run on the main thread. The HTTP reactor
+                // stays responsive while the CLI fetches one log at a time.
+                loop {
+                    let .Ok(n) = try queue.recv() else { break }
+                    let result = cli_log(config.target.repo,n.job)
+                    let saved = try {
+                        std.sync.Shared.with_mutex<State,()>(state) { mut st =>
+                            finish(mut st.db,config.target.id,n,move result)?
+                            st.version += 1
+                        }
+                        true
+                    } catch { _ => { std.sys.Stdio.eprintln("Failed to persist job ${n.job}"); false } }
+                    if !saved { failed = true; handle.shutdown(); break }
+                    handle.wake()
+                }
+            } else {
+                let w1 = fork { worker(state,config,queue,handle) }
+                let w2 = fork { worker(state,config,queue,handle) }
+                let w3 = fork { worker(state,config,queue,handle) }
+                worker(state,config,queue,handle)
+                w1.join_ok(); w2.join_ok(); w3.join_ok()
+            }
+            let running = httpd.join_ok()
             if running is .None { failed = true }
         } }
         if !client.join_ok() { fail Issue.Demo }
@@ -129,19 +160,20 @@ fn port_number() -> u16 needs { std.sys.Env } fails { Issue } {
     if n == 0 || n > 65535 { fail Issue.Settings }
     n.to_u16()
 }
-pub fn main() fails { http.InvalidHeader,http.ClientError,mcp.http.Client.Error,std.json.Bad, Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,mcp.Error,mcp.events.Error,mcp.http.Error } {
+pub fn main() fails { mcp.stdio.Error,http.InvalidHeader,http.ClientError,mcp.http.Client.Error,std.json.Bad, Issue,bsqlite.Error,std.sys.IoError,std.os.Errno,mcp.Error,mcp.events.Error,mcp.http.Error } {
     provide { std.sys.Host,std.tasks.PoolTasks,tls.Unaudited } {
         let args = std.os.args()
         let mode = if args.is_empty() { "help" } else { args[0].clone() }
         match mode {
             "digest" => digest_stdin()?,
+            "stdio" => { if args.len() != 2 { fail Issue.Usage }; stdio(args[1])? },
             "listen" | "bridge" => { provide { http.LiteralLookup,http.TlsNone,http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true}) } { listen(port_number()?,mode == "bridge")? } },
             "replay" => { if args.len() != 2 { fail Issue.Usage }; replay(args[1])? },
             "probe" => { if args.len() != 2 || args[1] != "--receive-only" { fail Issue.Usage }; serve(mode,port_number()?)? },
             "score" => { if args.len() != 2 { fail Issue.Usage }; score(args[1])? },
             "demo" => serve(mode,0)?,
             "serve" | "playground" => serve(mode,port_number()?)?,
-            _ => { std.sys.Stdio.write_out("gh-mcp-blood: demo | playground | serve | listen | bridge | digest | replay DIR | probe --receive-only | score FILE\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
+            _ => { std.sys.Stdio.write_out("gh-mcp-blood: serve | stdio DATABASE | listen | bridge | digest | replay DIR | probe --receive-only | score FILE | demo | playground\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
         }
     }
 }

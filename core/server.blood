@@ -6,7 +6,7 @@ struct Subscription {
 struct State {
     db: bsqlite.Database, epoch: str, server: mcp.http.Server, streams: std.BTreeMap<u64,Subscription>, version: u64
 }
-fn server() -> mcp.http.Server fails { mcp.Error,mcp.http.Error,mcp.events.Error } {
+fn tools_catalog() -> mcp.Catalog fails { mcp.Error } {
     let run = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"runId":{"type":"integer"},"runAttempt":{"type":"integer"}},"required":["repo","runId"]}"#)?
     let job = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"jobId":{"type":"integer"}},"required":["repo","jobId"]}"#)?
     let tools: Vec<mcp.Tool> = [
@@ -14,10 +14,13 @@ fn server() -> mcp.http.Server fails { mcp.Error,mcp.http.Error,mcp.events.Error
         mcp.Tool.new("github_get_job_error","Read one untrusted job digest.",move job),
         mcp.Tool.new("github_ci_snapshot","List active failed attempts and the matching event cursor.",mcp.Schema.parse(r#"{"type":"object"}"#)?)
     ]
+    mcp.Catalog.new(tools:move tools)?
+}
+fn server() -> mcp.http.Server fails { mcp.Error,mcp.http.Error,mcp.events.Error } {
     let session = mcp.Session.Config {server:mcp.Implementation {name:"gh-mcp-blood",version:"0.2.0"},unhandled_requests:.Forward,extensions:.Some(mcp.events.server_capability()?)}
     let names: Vec<mcp.http.NameMapping> = []
     for p in mcp.events.name_header_mappings() { names.push(mcp.http.NameMapping {method:p.0.clone(),param_key:p.1.clone()}) }
-    mcp.http.Server.new(mcp.http.Server.Config {session,extra_name_mappings:names},mcp.Catalog.new(tools:move tools)?)?
+    mcp.http.Server.new(mcp.http.Server.Config {session,extra_name_mappings:names},tools_catalog()?)?
 }
 fn catalog() -> mcp.events.Catalog fails { mcp.Error,mcp.events.Error } {
     let event = mcp.events.EventType {name:EVENT.clone(),description:"A failed job was processed or a workflow finished.",delivery:[.Push,.Poll],

@@ -1,0 +1,25 @@
+/// T3 reads the WAL directly. It gets neither GitHub credentials nor a bearer token.
+namespace gh_mcp_blood
+
+fn stored_tool(path: str, call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer db.close()
+    let rows = db.query("SELECT target,epoch FROM config WHERE id=1")?
+    let target = std.json.decode<Target>(cell(rows,0,0)?) ?? fail bsqlite.Error.Usage
+    let epoch = cell(rows,0,1)?
+    let _ = db.exec("BEGIN")?
+    tool(mut db,epoch,target,call.name,call.arguments_raw)?
+}
+
+fn stdio(path: str) needs { std.sys.Stdio,std.sys.Fs } fails { mcp.Error,mcp.stdio.Error } {
+    let cfg = mcp.Session.Config.new("gh-mcp-blood","0.2.0")
+    let session = mcp.Session.new(move cfg,tools_catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if event is .CallTool {call} {
+            let reply = stored_tool(path,call) ?? mcp.Tool.Result.error("Monitor database unavailable")
+            let _ = session.reply_tool(call.id,move reply)
+        }
+    }
+}
