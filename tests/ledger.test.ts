@@ -143,3 +143,25 @@ test("non-GitHub subscription and cursor-bearing heartbeat need no GitHub fields
   expect(l.checkpoint().cursor).toBe("c");
   l.close();
 });
+
+test("35 staggered failures, a gate, duplicates and reverse replay start once", async () => {
+  const { simulate } = await import("../replay/delivery");
+  const jobs = Array.from({ length: 36 }, (_, i) => ({
+    jobId: String(i + 1),
+    completedAt: new Date(1000 * i * 25).toISOString(),
+    anchor: i === 35 ? null : "failure",
+  }));
+  expect(await simulate("127", 1, jobs)).toBe(1);
+});
+test("10-second poll model accounts for the second page only after fanout", async () => {
+  const { pollCost } = await import("../replay/delivery");
+  const jobs = Array.from({ length: 101 }, (_, i) => ({
+    id: i,
+    run_id: 42,
+    run_attempt: 1,
+    created_at: new Date(i === 100 ? 15000 : 0).toISOString(),
+    completed_at: new Date(21000).toISOString(),
+    conclusion: "success",
+  }));
+  expect(pollCost(jobs)).toBe(6);
+});

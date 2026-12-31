@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pollCost, simulate, type Timing } from "./delivery";
 import { extract, sha, signature } from "./digest";
 
 type Job = {
@@ -34,6 +35,8 @@ let primary = 0,
   collisions = 0,
   splits = 0,
   aggregates = 0;
+let simulatedStarts = 0,
+  pollPageReads = 0;
 const attempts = new Set<string>();
 for (const run of cases) {
   const key = `${run.runId}:${run.attempt}`;
@@ -47,6 +50,26 @@ for (const run of cases) {
   )
     throw Error("invalid or duplicate attempt");
   attempts.add(key);
+  const jobs: Timing[] = JSON.parse(
+    readFileSync(join(dir, `${run.runId}.json`), "utf8"),
+  );
+  const failed = jobs.filter((j) => j.conclusion === "failure");
+  if (
+    jobs.length !== run.jobCount ||
+    new Set(jobs.map((j) => j.id)).size !== run.jobCount ||
+    jobs.some(
+      (j) => String(j.run_id) !== run.runId || j.run_attempt !== run.attempt,
+    ) ||
+    failed.length !== run.failures.length ||
+    !failed.every((j) =>
+      run.failures.some(
+        (f) => f.jobId === String(j.id) && f.completedAt === j.completed_at,
+      ),
+    )
+  )
+    throw Error("job census mismatch");
+  pollPageReads += pollCost(jobs);
+  simulatedStarts += await simulate(run.runId, run.attempt, run.failures);
   const classes = new Map<string, string>(),
     groups = new Map<string, string>();
   let useful = 0,
@@ -113,6 +136,8 @@ const pass =
 console.log(
   JSON.stringify({
     corpus: sha(file),
+    simulatedStarts,
+    pollPageReads,
     primary,
     aggregates,
     matched,
