@@ -1,0 +1,29 @@
+namespace gh_mcp_blood
+
+test "recent lists distinct revisions and reruns without exposing diagnostics" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer db.close()
+        let target = Target {repo:"demo/project",id:1,branch:"main"}
+        let epoch = initialize(mut db,target,"epoch")?
+        assert recent(mut db,target)?.last_event_at is .None
+        for run in 1..=13 {
+            let a = Attempt {run,attempt:1,head:"a",revision:0,terminal:true,conclusion:.Some("success"),jobs:[]}
+            publish(mut db,1,mut a)?
+        }
+        let failed = Attempt {run:13,attempt:2,head:"a",revision:0,terminal:true,conclusion:.Some("failure"),jobs:[]}
+        publish(mut db,1,mut failed)?
+        let job = Job {job:1,status:"ok",digest:extract(b"##[error]private diagnostic")}
+        let active = Attempt {run:14,attempt:1,head:"b",revision:0,terminal:false,conclusion:.None,jobs:[job.clone(),Job {job:2,..job.clone()}]}
+        for i in 0..33 { publish(mut db,1,mut active)? }
+        let result = recent(mut db,target)?
+        assert result.attempts.len() == 12 && result.attempts[11].run_id == "4"
+        assert result.last_event_at == .Some(result.attempts[0].stamp.clone())
+        assert result.attempts[0].revision == 33 && result.attempts[0].group_count == 1
+        assert result.attempts[1].attempt == 2 && result.attempts[1].failed_jobs == 0
+        assert result.attempts[2].conclusion == .Some("success")
+        assert snapshot(mut db,epoch,1)?.attempts.len() == 1
+        let json = std.json.encode(result)
+        assert json.contains("\"groupCount\":1") && !json.contains("private diagnostic") && !json.contains("findings")
+    }
+}

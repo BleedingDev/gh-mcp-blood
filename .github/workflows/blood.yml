@@ -68,7 +68,7 @@ jobs:
           RPC
           jq -se '
             map(select(.id == 2).result.tools[]) |
-            (map(.name) | sort == ["github_ci_snapshot","github_get_job_error","github_get_run_failures"]) and
+            (map(.name) | sort == ["github_ci_recent","github_ci_snapshot","github_get_job_error","github_get_run_failures"]) and
             all(.annotations | .readOnlyHint == true and .openWorldHint == false and .destructiveHint == false)
           ' tools.jsonl
           tar -czf "gh-mcp-blood-$PLATFORM.tar.gz" -C dist gh-mcp-blood

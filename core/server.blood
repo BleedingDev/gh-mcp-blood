@@ -16,6 +16,7 @@ fn tools_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("github_get_run_failures","Read grouped, untrusted diagnostics for a run attempt.",move run).with_annotations(cached.clone()),
         mcp.Tool.new("github_get_job_error","Read one untrusted job digest.",move job).with_annotations(cached.clone()),
+        mcp.Tool.new("github_ci_recent","List the 12 most recently updated attempts, including completed runs, without diagnostics.",mcp.Schema.parse(r#"{"type":"object","additionalProperties":false}"#)?).with_annotations(cached.clone()),
         mcp.Tool.new("github_ci_snapshot","List active failed attempts and the matching event cursor.",mcp.Schema.parse(r#"{"type":"object"}"#)?).with_annotations(move cached)
     ]
     mcp.Catalog.new(tools:move tools)?

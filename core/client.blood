@@ -69,7 +69,7 @@ fn simulate(mode: str,config: Config,port: u16)
         }
         let c = connect(port,config.token)?
         defer c.close()
-        if c.list_tools()?.len() != 3 { fail Issue.Demo }
+        if c.list_tools()?.len() != 4 { fail Issue.Demo }
         let snapshot = std.json.decode<Snapshot>(read_tool(mut c,"github_ci_snapshot","{}")?)?
         let s = subscribe(port,config.token,.Some(snapshot.cursor.clone()))?
         defer s.close()
@@ -84,6 +84,8 @@ fn simulate(mode: str,config: Config,port: u16)
             if change.revision != revision || change.terminal != (job == 0) { fail Issue.Demo }
             std.sys.Stdio.write_out("${occurrence.name} revision=$revision failed=${change.failed_jobs} terminal=${change.terminal}\n")?
         }
+        let history = std.json.decode<Recent>(read_tool(mut c,"github_ci_recent","{}")?)?
+        if history.attempts.len() != 1 || history.attempts[0].revision != revision || history.attempts[0].group_count != 1 { fail Issue.Demo }
         let raw = read_tool(mut c,"github_get_run_failures",r#"{"repo":"demo/project","runId":123,"runAttempt":1}"#)?
         let report = std.json.decode<Manifest>(raw)?
         if report.groups.len() != 1 || report.groups[0].jobs != [12u64,34u64] || report.groups[0].finding.message != "Missing property" { fail Issue.Demo }

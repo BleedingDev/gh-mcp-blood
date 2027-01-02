@@ -166,6 +166,7 @@ pub fn main() fails { mcp.stdio.Error,http.InvalidHeader,http.ClientError,mcp.ht
         let mode = if args.is_empty() { "help" } else { args[0].clone() }
         match mode {
             "digest" => digest_stdin()?,
+            "recent" => { if args.len() != 2 || !args[1].starts_with("/") { fail Issue.Usage }; print_recent(args[1])? },
             "stdio" => { if args.len() != 2 { fail Issue.Usage }; stdio(args[1])? },
             "listen" | "bridge" => { provide { http.LiteralLookup,http.TlsNone,http.ClientFetch(http.ClientFetchConfig {allow_http:true,allow_private_ips:true}) } { listen(port_number()?,mode == "bridge")? } },
             "replay" => { if args.len() != 2 { fail Issue.Usage }; replay(args[1])? },
@@ -173,7 +174,7 @@ pub fn main() fails { mcp.stdio.Error,http.InvalidHeader,http.ClientError,mcp.ht
             "score" => { if args.len() != 2 { fail Issue.Usage }; score(args[1])? },
             "demo" => serve(mode,0)?,
             "serve" | "playground" => serve(mode,port_number()?)?,
-            _ => { std.sys.Stdio.write_out("gh-mcp-blood: serve | stdio DATABASE | listen | bridge | digest | replay DIR | probe --receive-only | score FILE | demo | playground\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
+            _ => { std.sys.Stdio.write_out("gh-mcp-blood: serve | stdio DATABASE | recent ABSOLUTE_DB_PATH | listen | bridge | digest | replay DIR | probe --receive-only | score FILE | demo | playground\n")?; if mode != "help" && mode != "--help" { fail Issue.Usage } },
         }
     }
 }

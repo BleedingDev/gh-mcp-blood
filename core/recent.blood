@@ -1,0 +1,57 @@
+namespace gh_mcp_blood
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RecentAttempt {
+    repository_id: str, run_id: str, attempt: u64, head_sha: str,
+    revision: u64, terminal: bool, failed_jobs: u64, conclusion: Option<str>,
+    stamp: str, group_count: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Recent {
+    repo: str, branch: str, repository_id: str, last_event_at: Option<str>, attempts: Vec<RecentAttempt>
+}
+
+fn recent(mut db: bsqlite.Database, target: Target) -> Recent needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempts: Vec<RecentAttempt> = []
+    let seen: std.Set<str> = std.Set.new()
+    let last_event_at: Option<str> = .None
+    // Sequence orders commits even when timestamps tie. Limit after deduplicating revisions.
+    let before = bounds(mut db)?.1 + 1
+    while attempts.len() < 12 {
+        let rows = query(mut db,"SELECT seq,stamp,data FROM events WHERE seq<? ORDER BY seq DESC LIMIT 32",[val(before)])?
+        if rows.is_empty() { break }
+        for i in 0..rows.len() {
+            before = number(rows,i,0)?
+            let c = std.json.decode<Change>(cell(rows,i,2)?) ?? fail bsqlite.Error.Usage
+            if !seen.insert("${c.run_id}:${c.attempt}") { continue }
+            let stamp = cell(rows,i,1)?
+            if attempts.is_empty() { last_event_at = .Some(stamp.clone()) }
+            let run = std.text.parse_u64(c.run_id) ?? fail bsqlite.Error.Usage
+            let a = lookup(mut db,run,c.attempt)? ?? fail bsqlite.Error.Usage
+            let hashes: std.Set<str> = std.Set.new()
+            for j in a.jobs {
+                if j.digest is .Some(d) {
+                    for f in d.findings { let _ = hashes.insert(signature(f)) }
+                }
+            }
+            attempts.push(RecentAttempt {repository_id:c.repository_id.clone(),run_id:c.run_id.clone(),attempt:c.attempt,
+                head_sha:c.head_sha.clone(),revision:c.revision,terminal:c.terminal,failed_jobs:c.failed_jobs,
+                conclusion:c.conclusion.clone(),stamp,group_count:hashes.len()})
+            if attempts.len() == 12 { break }
+        }
+    }
+    Recent {repo:target.repo.clone(),branch:target.branch.clone(),repository_id:"${target.id}",last_event_at,attempts}
+}
+
+fn print_recent(path: str) needs { std.sys.Fs,std.sys.Stdio } fails { bsqlite.Error,std.sys.IoError } {
+    let db = bsqlite.Database.open(path)?
+    defer db.close()
+    let _ = db.exec("BEGIN")?
+    let rows = db.query("SELECT target FROM config WHERE id=1")?
+    let target = std.json.decode<Target>(cell(rows,0,0)?) ?? fail bsqlite.Error.Usage
+    let json = std.json.encode(recent(mut db,target)?)
+    std.sys.Stdio.write_out("$json\n")?
+}

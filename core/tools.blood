@@ -71,6 +71,7 @@ fn snapshot(mut db: bsqlite.Database, epoch: str, id: u64) -> Snapshot needs { s
 }
 fn tool(mut db: bsqlite.Database, epoch: str, target: Target, name: str, raw: str) -> mcp.Tool.Result
     needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name == "github_ci_recent" { return .text(std.json.encode(recent(mut db,target)?)) }
     if name == "github_ci_snapshot" { return .text(std.json.encode(snapshot(mut db,epoch,target.id)?)) }
     let args = std.json.Cursor.new(raw)
     if (args.str_or("repo","") ?? "") != target.repo { return .error("Repository not configured") }
