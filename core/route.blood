@@ -1,0 +1,42 @@
+/// The project plugin commits ownership before the bridge can start a workflow.
+namespace gh_mcp_blood
+
+const DELIVER: str = "t3_p_bleedingdev__blood-ci_deliver"
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DeliveryArgs { project_id: str, command_id: str, input: Change }
+@derive(std.Json)
+struct RouteDecision { owner: str, revision: u64, pending: bool }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DeliveryReceipt { command_id: str, value: RouteDecision }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DeliveryResult { is_error: bool, structured_content: DeliveryReceipt }
+@derive(std.Json)
+struct DeliveryResponse { id: u64, result: DeliveryResult }
+
+fn choose_owner(port: u16, token: str, project: str, change: Change) -> str needs { http.Client } fails { Issue } {
+    let id = "blood:${attempt_key(change)?}:${change.revision}"
+    let args = std.json.encode(DeliveryArgs {project_id:project.clone(),command_id:id.clone(),input:change.clone()})
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#
+    body.push(std.json.encode(DELIVER))
+    body.push(r#", "arguments":"#)
+    body.push(args)
+    body.push(r#", "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+    let response = try {
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/mcp").with_json_body(body).with_bearer(token)?
+            .with_header("Accept","application/json, text/event-stream")?.with_header("Mcp-Method","tools/call")?
+            .with_header("Mcp-Name",DELIVER)?.with_header("MCP-Protocol-Version","2026-07-28")?
+            .with_timeout(http.ClientTimeout {total_ms:10000}).with_max_response_bytes(65536)
+        http.Client.execute(req)?
+    } catch { _ => fail Issue.Command }
+    if response.status != 200 { fail Issue.Command }
+    let text = std.text.from_utf8_slice(response.bytes()) ?? fail Issue.Command
+    let rpc = std.json.decode<DeliveryResponse>(text) ?? fail Issue.Command
+    let receipt = rpc.result.structured_content
+    if rpc.id != 1 || rpc.result.is_error || receipt.command_id != id || receipt.value.revision < change.revision { fail Issue.Command }
+    let owner = receipt.value.owner
+    if owner != "workflow" && owner != "thread" { fail Issue.Command }
+    owner.clone()
+}

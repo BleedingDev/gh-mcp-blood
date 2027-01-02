@@ -72,6 +72,9 @@ jobs:
             all(.annotations | .readOnlyHint == true and .openWorldHint == false and .destructiveHint == false)
           ' tools.jsonl
           tar -czf "gh-mcp-blood-$PLATFORM.tar.gz" -C dist gh-mcp-blood
+      - name: Check native bridge recovery against a local T3 receipt endpoint
+        if: matrix.platform == 'linux-x86_64'
+        run: BLOOD_BIN="$PWD/dist/gh-mcp-blood" node --test t3-plugin/test/bridge.test.js t3-plugin/test/plugin.test.js
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gh-mcp-blood-${{ matrix.platform }}

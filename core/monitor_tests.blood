@@ -100,3 +100,18 @@ test "a read-only T3 tool sees the latest committed WAL revision without credent
         assert !result.is_error()
     }
 }
+
+test "Blood CI accepts only the project plugin's correlated routing receipt" {
+    provide { http.Client.Stub(.empty()) } {
+        let item = Change {repository_id:"123",run_id:"1",attempt:1,head_sha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",revision:2,failed_jobs:2,terminal:false,conclusion:.None}
+        let ok = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"commandId":"blood:123:1:1:2","value":{"owner":"thread","revision":2,"pending":true}}}}"#
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post,.Exact {path:"/mcp"},200,move headers,std.bytes.of_str(ok)))
+        assert choose_owner(3781,"test-token","pilot",item)? == "thread"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Mcp-Name") == .Some(DELIVER.clone())
+        assert requests[0].headers.get("Authorization") == .Some("Bearer test-token")
+        let wrong: Option<str> = try choose_owner(3781,"test-token","pilot",Change {revision:3,..item.clone()})
+        assert wrong is .None
+    }
+}

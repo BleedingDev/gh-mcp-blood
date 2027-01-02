@@ -15,7 +15,7 @@ fn attempt_key(item: Change) -> str fails { Issue } {
     "${item.repository_id}:${item.run_id}:${item.attempt}"
 }
 fn checkpoint(mut db: bsqlite.Database, source: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error,Issue } {
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY, source TEXT, cursor TEXT); CREATE TABLE IF NOT EXISTS work(k TEXT PRIMARY KEY, revision INTEGER, terminal INTEGER, started INTEGER, sent INTEGER);")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS routes(k TEXT PRIMARY KEY, payload TEXT NOT NULL, owner TEXT); CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY, source TEXT, cursor TEXT); CREATE TABLE IF NOT EXISTS work(k TEXT PRIMARY KEY, revision INTEGER, terminal INTEGER, started INTEGER, sent INTEGER);")?
     let rows = db.query("SELECT source,cursor FROM checkpoint WHERE id=1")?
     if rows.is_empty() { return .None }
     if cell(rows,0,0)? != source { fail Issue.Gap }
@@ -30,7 +30,9 @@ fn ingest(mut db: bsqlite.Database, source: str, previous: Option<str>, batch: S
         if item.failed_jobs == 0 { continue }
         let key = attempt_key(item)?
         let _ = write(mut db,"INSERT OR IGNORE INTO work VALUES(?,0,0,0,0)",[txt(key)])?
-        let _ = write(mut db,"UPDATE work SET revision=?,terminal=? WHERE k=? AND revision<?",[val(item.revision),bsqlite.OwnedVal.bool(item.terminal),txt(key),val(item.revision)])?
+        if write(mut db,"UPDATE work SET revision=?,terminal=? WHERE k=? AND revision<?",[val(item.revision),bsqlite.OwnedVal.bool(item.terminal),txt(key),val(item.revision)])? > 0 {
+            let _ = write(mut db,"INSERT INTO routes(k,payload) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET payload=excluded.payload",[txt(key),txt(std.json.encode(item))])?
+        }
     }
     let _ = write(mut db,"INSERT OR REPLACE INTO checkpoint VALUES(1,?,?)",[txt(source),txt(batch.cursor)])?
     let _ = db.exec("COMMIT")?
@@ -47,13 +49,30 @@ fn command(move args: Vec<str>) -> str needs { std.sys.Process,std.sys.Env } fai
     let result = try { std.sys.Process.run(cmd)? } catch { _ => fail Issue.Command }
     result.stdout.clone()
 }
-fn dispatch(mut db: bsqlite.Database,workflow: str) needs { std.sys.Fs,std.sys.Process,std.sys.Env } fails { Issue,bsqlite.Error } {
-    let rows = db.query("SELECT k,revision,terminal,started FROM work WHERE sent<revision ORDER BY k")?
+fn dispatch(mut db: bsqlite.Database,workflow: str) needs { std.sys.Fs,std.sys.Process,std.sys.Env,http.Client } fails { Issue,bsqlite.Error } {
+    let rows = db.query("SELECT work.k,revision,terminal,started,coalesce(routes.payload,''),coalesce(routes.owner,'') FROM work LEFT JOIN routes USING(k) WHERE sent<revision ORDER BY work.k")?
     for i in 0..rows.len() {
         let key = cell(rows,i,0)?
         let revision = number(rows,i,1)?
         let update = Update {revision,terminal:number(rows,i,2)? != 0}
-        if number(rows,i,3)? == 0 {
+        let started = number(rows,i,3)? != 0
+        let prior = cell(rows,i,5)?
+        let route = if started || prior == "workflow" { "workflow" } else if std.sys.Env.var("T3_BLOOD_PROJECT") is .Some(project) {
+            let port = std.text.parse_u64(env("T3_BLOOD_PORT")?) ?? fail Issue.Settings
+            if port == 0 || port > 65535 || project.is_empty() { fail Issue.Settings }
+            let item = std.json.decode<Change>(cell(rows,i,4)?) ?? fail Issue.Command
+            if attempt_key(item)? != key || item.revision != revision { fail Issue.Command }
+            // Once a call may have reached T3, disabling routing must not start a second owner.
+            if prior.is_empty() { let _ = write(mut db,"UPDATE routes SET owner='selecting' WHERE k=?",[txt(key)])? }
+            choose_owner(port.to_u16(),env("T3_BLOOD_TOKEN")?,project,item)?
+        } else if prior == "selecting" { fail Issue.Settings } else { "workflow" }
+        if !prior.is_empty() && prior != "selecting" && prior != route { fail Issue.Command }
+        let _ = write(mut db,"UPDATE routes SET owner=? WHERE k=?",[txt(route),txt(key)])?
+        if route == "thread" {
+            let _ = write(mut db,"UPDATE work SET sent=? WHERE k=?",[val(revision),txt(key)])?
+            continue
+        }
+        if !started {
             let input = std.json.encode(Start {key:key.clone(),reference:key.clone()})
             let response = command(["workflow","start",workflow.clone(),"--key",key.clone(),"--input",input,"--json"])?
             let run = std.json.Cursor.new(response).field("run") ?? fail Issue.Command

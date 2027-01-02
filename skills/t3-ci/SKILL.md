@@ -7,6 +7,12 @@ description: Use T3 notifications instead of polling GitHub or setting timers. U
 
 Never poll GitHub or schedule a recheck. Do not use `sleep`, `gh run watch`, `pr-wait`, or `events/poll`. Resume on a notification or a new request.
 
+## Blood CI on main
+
+For `BleedingDev/gh-mcp-blood` only, push to `main` and finish your turn. Failures go to read-only triage unless Blood CI explicitly offers original-thread routing. If it does, register the pushed `headSha` with **bind** before finishing. Never claim another thread’s push. For a requested status, read `github_ci_recent` once. The last event is not a heartbeat.
+
+On a Blood CI wake, check the exact SHA and attempt before investigating. Read the cached failure manifest, then acknowledge its revision with **ack** if available. A wake is not approval to edit, push, rerun jobs or reply to a reviewer.
+
 ## Pull requests
 
 1. Read the head and checks once with `pull_request_read`. Include review threads as needed. If the user only wants status, report it and stop.

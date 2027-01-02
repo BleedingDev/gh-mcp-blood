@@ -57,7 +57,7 @@ Register the executable as a local stdio MCP server. Use absolute paths and poin
 }
 ```
 
-This gives T3 read-only access to the latest committed diagnostics without passing it GitHub credentials or the MCP bearer token. Call `github_get_run_failures` with `repo`, `runId` and `runAttempt`, `github_get_job_error` with `repo` and `jobId`, or `github_ci_snapshot` with `{}` for active failed attempts. Registration alone does not wake a thread. The [t3-ci skill](skills/t3-ci/SKILL.md) uses T3’s PR watch instead of timers.
+This gives T3 read-only access to the latest committed diagnostics without passing it GitHub credentials or the MCP bearer token. Call `github_get_run_failures` with `repo`, `runId` and `runAttempt`, `github_get_job_error` with `repo` and `jobId`, `github_ci_snapshot` with `{}` for active failed attempts, or `github_ci_recent` with `{}` for the last 12 updated attempts, including successes and failures with no job diagnostics. Registration alone does not wake a thread. The [t3-ci skill](skills/t3-ci/SKILL.md) uses T3’s PR watch instead of timers.
 
 For push delivery, run `./gh-mcp-blood listen` with the same MCP token and port as the server. Other MCP Events clients can subscribe to `github.ci.attempt_changed` with `{}` at `http://127.0.0.1:8787/mcp` using `Authorization: Bearer <GH_MCP_BLOOD_TOKEN>`.
 
@@ -68,6 +68,42 @@ For workflow delivery, set `T3_WORKFLOW` to an **existing** workflow in your T3 
 - Use one bridge per `.local/bridge.sqlite`. Restart after a disconnect or CLI failure to resume pending work. A cursor gap stops delivery. Reconcile missed attempts before starting a fresh database.
 
 Enable **Settings → Labs → Workflows** before starting the bridge. If the bundled loader reports `Duration_namespaceObject is not defined`, upgrade to a build with [ScriptedAlchemy’s loader fix](https://github.com/ScriptedAlchemy/t3code/pull/1078). We verified workflow registration and signal delivery on `0.1.19-nightly.20270102.699`.
+
+## Blood CI for the ScriptedAlchemy T3 fork
+
+The optional format 29 feature adds **Blood CI** to the sidebar and contributes no-polling guidance at turn start and steer. Only the configured T3 project can read the cache or receive context. The screen lists the latest 12 attempts for `BleedingDev/gh-mcp-blood` on `main`. Refresh reads local SQLite through the Blood executable; it does not contact GitHub. The last event time does not prove that the tunnel is connected. A failed run without failed jobs appears on the screen but does not start an agent.
+
+The plugin is built with Node 24+ for T3's Node host. Neither the monitor nor the bridge needs Node. With T3 running, create ignored `t3-plugin/local.json` using the local origin from `t3 mcp url` (omit `/mcp`), the exact project ID and absolute paths outside the checkout:
+
+```json
+{
+  "origin": "http://127.0.0.1:3781",
+  "projectId": "mcp:00000000-0000-0000-0000-000000000000",
+  "binary": "/absolute/path/gh-mcp-blood",
+  "database": "/absolute/path/.local/monitor.sqlite"
+}
+```
+
+```sh
+cd t3-plugin
+npm ci --ignore-scripts
+npm test
+BLOOD_BIN=/absolute/path/gh-mcp-blood npm run test:bridge
+npm run build
+t3 plugins pack dist .sdk/release
+```
+
+Use the printed `t3 plugins feature enable` command and restart T3. The local package embeds paths and the target project ID; keep it private. Do not use `feature install`, which replaces the existing selection.
+
+### Original-thread routing (opt-in, not enabled by default)
+
+By default, the existing workflow owns every failed attempt. No additional T3 credential is needed. The plugin does not offer binding or wake tools in this mode.
+
+Routing requires a separately authorized T3 MCP client allowed to run host-effect commands. This fork requires broad access, not just permission to wake one project's threads. Do not use a UI WebSocket command as a service: T3 marks those requests as coming from a person. Do not change access ceilings. If that wider grant is inappropriate, keep workflow delivery.
+
+For an authorized installation, add only the dedicated client's non-secret `bridgeSessionId` to the local build config, rebuild, enable and restart T3. Set `T3_BLOOD_PROJECT` to the same project ID, `T3_BLOOD_PORT` to the loopback T3 port and `T3_BLOOD_TOKEN` to that client's bearer token in the **bridge process only**, then restart the bridge. Never put tokens in build config, source or command arguments. Renew the pin and token together if the T3 session changes.
+
+`bind` associates the calling thread with a full SHA. `deliver` accepts only the pinned client and keeps one owner per run attempt. A later bind does not take an attempt away from a workflow. New revisions for an active binding save pending work and request a wake in the same commit. A dropped wake leaves a reminder for the next turn. `ack` must match the owning thread, current head and revision. A missing or uncertain delivery receipt stops dispatch with work still pending; correct the connection before restarting. No automation here edits code, pushes, reruns jobs or posts comments. PR checks and reviews still use T3's PR watch.
 
 ## Test on GitHub and publish
 
