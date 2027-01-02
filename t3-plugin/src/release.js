@@ -1,6 +1,6 @@
 import { routingCollection, routingDeclaration } from './routing.ts';
 
-export const identity = { pluginId: 'bleedingdev/blood-ci', releaseId: 'blood-ci-v2', hostApiVersion: '1' };
+export const identity = { pluginId: 'bleedingdev/blood-ci', releaseId: 'blood-ci-v3', hostApiVersion: '1' };
 export const screen = { localId: 'recent', version: '1', scope: 'project', access: 'read' };
 export const context = { localId: 'ci-status', version: 1, order: 200, policy: 'optional', maxTokens: 384, phases: ['start', 'steer'] };
 const command = (localId, title, description, effects = 'data') => ({

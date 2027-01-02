@@ -52,7 +52,7 @@ const collect = request => Effect.gen(function* () {
   return delivered ? [] : items;
 });
 export const featurePlugin = {
-  ...identity, target: 'node', domains: [routing], projectStorage: [routingCollection],
+  ...identity, releaseId: config.releaseId, target: 'node', domains: [routing], projectStorage: [routingCollection],
   contexts: [{
     declaration: context, collect,
     revalidate: (request, items) => !items.length ? Effect.succeed(true) : Effect.map(currentItems(request), current =>
