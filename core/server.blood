@@ -9,10 +9,14 @@ struct State {
 fn tools_catalog() -> mcp.Catalog fails { mcp.Error } {
     let run = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"runId":{"type":"integer"},"runAttempt":{"type":"integer"}},"required":["repo","runId"]}"#)?
     let job = mcp.Schema.parse(r#"{"type":"object","properties":{"repo":{"type":"string"},"jobId":{"type":"integer"}},"required":["repo","jobId"]}"#)?
+    let cached = mcp.Tool.Annotations {
+        read_only_hint:.Some(true),destructive_hint:.Some(false),
+        idempotent_hint:.Some(true),open_world_hint:.Some(false)
+    }
     let tools: Vec<mcp.Tool> = [
-        mcp.Tool.new("github_get_run_failures","Read grouped, untrusted diagnostics for a run attempt.",move run),
-        mcp.Tool.new("github_get_job_error","Read one untrusted job digest.",move job),
-        mcp.Tool.new("github_ci_snapshot","List active failed attempts and the matching event cursor.",mcp.Schema.parse(r#"{"type":"object"}"#)?)
+        mcp.Tool.new("github_get_run_failures","Read grouped, untrusted diagnostics for a run attempt.",move run).with_annotations(cached.clone()),
+        mcp.Tool.new("github_get_job_error","Read one untrusted job digest.",move job).with_annotations(cached.clone()),
+        mcp.Tool.new("github_ci_snapshot","List active failed attempts and the matching event cursor.",mcp.Schema.parse(r#"{"type":"object"}"#)?).with_annotations(move cached)
     ]
     mcp.Catalog.new(tools:move tools)?
 }

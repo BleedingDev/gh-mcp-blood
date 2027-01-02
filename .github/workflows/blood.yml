@@ -66,7 +66,11 @@ jobs:
           {"jsonrpc":"2.0","method":"notifications/initialized"}
           {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
           RPC
-          jq -se 'map(select(.id == 2).result.tools[].name) | sort == ["github_ci_snapshot","github_get_job_error","github_get_run_failures"]' tools.jsonl
+          jq -se '
+            map(select(.id == 2).result.tools[]) |
+            (map(.name) | sort == ["github_ci_snapshot","github_get_job_error","github_get_run_failures"]) and
+            all(.annotations | .readOnlyHint == true and .openWorldHint == false and .destructiveHint == false)
+          ' tools.jsonl
           tar -czf "gh-mcp-blood-$PLATFORM.tar.gz" -C dist gh-mcp-blood
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
