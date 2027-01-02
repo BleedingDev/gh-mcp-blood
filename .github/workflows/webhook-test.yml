@@ -6,6 +6,10 @@ on:
         description: 'Intentionally fail a job to test the monitor (type fail)'
         required: true
         type: string
+      staggered:
+        description: 'Fail a second job after the first to test same-thread updates'
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   diagnostic:
@@ -16,4 +20,15 @@ jobs:
       - name: Emit a known diagnostic
         run: |
           echo '::error::Monitor delivery test'
+          exit 1
+
+  follow-up:
+    needs: diagnostic
+    if: failure() && inputs.staggered && needs.diagnostic.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Emit a distinct diagnostic
+        run: |
+          echo '::error::Monitor follow-up delivery test'
           exit 1

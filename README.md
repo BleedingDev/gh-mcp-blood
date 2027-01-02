@@ -67,11 +67,13 @@ For workflow delivery, set `T3_WORKFLOW` to an **existing** workflow in your T3 
 - It signals that channel with `{"revision":1,"terminal":false}` and a stable signal ID per revision. Signal acceptance does not prove the workflow applied the change.
 - Use one bridge per `.local/bridge.sqlite`. Restart after a disconnect or CLI failure to resume pending work. A cursor gap stops delivery. Reconcile missed attempts before starting a fresh database.
 
-The ScriptedAlchemy T3 build `0.1.19-nightly.20261230.662` reported `Duration_namespaceObject is not defined` while loading workflows. Check your installation before using `bridge`. No other command needs the workflow loader.
+Enable **Settings → Labs → Workflows** before starting the bridge. If the bundled loader reports `Duration_namespaceObject is not defined`, upgrade to a build with [ScriptedAlchemy’s loader fix](https://github.com/ScriptedAlchemy/t3code/pull/1078). We verified workflow registration and signal delivery on `0.1.19-nightly.20270102.699`.
 
 ## Test on GitHub and publish
 
 Run **Blood** under Actions on `main` for a normal build. To verify the failure path, start `listen`, then manually run **Webhook delivery test** on `main` with `confirm` set to `fail`. That separate workflow deliberately turns red. Look for `failedJobs: 1` and call `github_get_run_failures` for that run and attempt. The diagnostic should contain `Monitor delivery test`. A completion event may arrive before the job event.
+
+To test staggered delivery, also check `staggered` when dispatching the test. The second job runs only after the first fails. Expect two failed jobs and two fingerprint groups in the final manifest. With a triage workflow connected, confirm both diagnostics reach the same run and thread. The bridge sends revision signals, not instructions to start new threads.
 
 Pull requests, pushes to `main` and version tags run the checks, tests and native release build on all three platforms. Pushing a `vX.Y.Z` tag publishes those tested archives and `SHA256SUMS` to GitHub Releases after every platform passes. Regular builds do not publish.
 
